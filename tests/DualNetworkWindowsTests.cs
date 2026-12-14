@@ -28,12 +28,26 @@ namespace FastLinkDirectTool.Tests
             {
                 Adapters = new[]
                 {
-                    new { Id=Corp,Name="Corp",Index=corporateIndex,Kind="Ethernet",IsUp=true,IsPhysical=true,Address=corporateAddress,PrefixLength=24,Gateway="192.0.2.1",DnsServers=new[]{"192.0.2.53"},HasIpv6Default=ipv6,Ipv6RouteSignature=ipv6?"::/0|fe80::1|256|25":"",Metric=55,Automatic=1 },
-                    new { Id=Internet,Name="Internet",Index=20,Kind="Wifi",IsUp=true,IsPhysical=true,Address="198.51.100.20",PrefixLength=24,Gateway="198.51.100.1",DnsServers=new[]{"203.0.113.53"},HasIpv6Default=false,Ipv6RouteSignature="",Metric=5,Automatic=0 }
+                    new { Id=Corp,Name="Corp",Index=corporateIndex,Kind="Ethernet",IsUp=true,IsPhysical=true,Address=corporateAddress,PrefixLength=24,Gateway="192.0.2.1",DnsServers=new[]{"192.0.2.53"},Ipv4RouteSignature="0.0.0.0/0|192.0.2.1|5",HasIpv6Default=ipv6,Ipv6RouteSignature=ipv6?"::/0|fe80::1|256|25":"",Metric=55,Automatic=1 },
+                    new { Id=Internet,Name="Internet",Index=20,Kind="Wifi",IsUp=true,IsPhysical=true,Address="198.51.100.20",PrefixLength=24,Gateway="198.51.100.1",DnsServers=new[]{"203.0.113.53"},Ipv4RouteSignature="0.0.0.0/0|198.51.100.1|5",HasIpv6Default=false,Ipv6RouteSignature="",Metric=5,Automatic=0 }
                 },
                 Defaults = new[] { new { Id=Corp,Cost=60L },new {Id=Internet,Cost=10L}},
                 SystemProxyActive=proxy,TunnelActive=false,OtherDnsPolicyPresent=false
             });
+        }
+
+        private static Dictionary<string, object> RawCapture()
+        { return (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(CaptureJson(10, "192.0.2.20", false, false).Output.Substring("DUAL_JSON:".Length)); }
+        private static Dictionary<string, object> AddSpectator(Dictionary<string, object> raw)
+        {
+            var spectator = new Dictionary<string, object> {
+                {"Id", "44444444-4444-4444-4444-444444444444"}, {"Name", "Spectator"}, {"Index", 30},
+                {"Kind", "Ethernet"}, {"IsUp", false}, {"IsPhysical", true}, {"Address", ""}, {"PrefixLength", 0},
+                {"Gateway", ""}, {"DnsServers", new string[0]}, {"Ipv4RouteSignature", ""},
+                {"HasIpv6Default", false}, {"Ipv6RouteSignature", ""}, {"Metric", 25}, {"Automatic", 1}
+            };
+            raw["Adapters"] = ((object[])raw["Adapters"]).Concat(new object[] { spectator }).ToArray();
+            return spectator;
         }
 
         private static Dictionary<string, object> ModeThreeIpv6Capture(string signature)
@@ -54,14 +68,14 @@ namespace FastLinkDirectTool.Tests
             internal bool Admin = true;
             internal DateTime Now = new DateTime(2026, 11, 24, 1, 0, 0, DateTimeKind.Utc);
             internal readonly DualNetworkWindowsPlatform Platform;
-            internal Fake()
+            internal Fake(Action<IDictionary<string, object>> sink = null, DualWorkerRecovery recovery = null)
             {
                 Platform = new DualNetworkWindowsPlatform(delegate(string command, int timeout)
                 {
                     Assert(timeout >= 1000 && timeout <= 20000, "unbounded timeout");
                     Commands.Add(command); scripts.Add(command);
                     Assert(Results.Count > 0, "unexpected command execution"); return Results.Dequeue();
-                }, delegate { return Admin; }, delegate { return Now; }, "fake-machine-user");
+                }, delegate { return Admin; }, delegate { return Now; }, "fake-machine-user", sink, recovery);
                 Platform.CorporateAdapterId = Corp; Platform.InternetAdapterId = Internet;
             }
             internal void Capture() { Results.Enqueue(CaptureJson(10, "192.0.2.20", false, false)); Platform.Capture(); }
@@ -74,6 +88,152 @@ namespace FastLinkDirectTool.Tests
 
         private static void PlatformTests()
         {
+            Test("worker recovery requires explicit paused session and injected runners never reach real worker", delegate
+            {
+                int recoveries=0;
+                Fake f=new Fake(null,delegate(bool allowed,out string code){recoveries++;Assert(allowed,"missing explicit request");code="worker_ready";return true;});
+                Throws(delegate{f.Platform.PrepareExplicitWorkerRecovery(false,true);});
+                Throws(delegate{f.Platform.PrepareExplicitWorkerRecovery(true,false);});
+                f.Admin=false;Throws(delegate{f.Platform.PrepareExplicitWorkerRecovery(true,true);});
+                Assert(recoveries==0&&f.Commands.Count==0,"rejected request touched worker or network");
+                f.Admin=true;f.Platform.PrepareExplicitWorkerRecovery(true,true);
+                Assert(recoveries==1&&f.Commands.Count==0,"explicit recovery ran a command");
+                Fake missing=new Fake();Throws(delegate{missing.Platform.PrepareExplicitWorkerRecovery(true,true);});
+                Assert(missing.Commands.Count==0,"fake recovery fell through to production runner");
+            });
+            Test("released worker discards stale read and topology proof before fresh capture", delegate
+            {
+                int recoveries=0;
+                Fake f=new Fake(null,delegate(bool allowed,out string code){recoveries++;code="worker_recovered_exited";return true;});
+                f.Capture();f.Now=f.Now.AddSeconds(20);f.Capture();f.Platform.ConfirmInternetForCurrentTopology();
+                f.Results.Enqueue(Value("automatic=1;metric=35"));f.Platform.Read(Metric());int commands=f.Commands.Count;
+                f.Platform.PrepareExplicitWorkerRecovery(true,true);
+                Assert(recoveries==1&&f.Commands.Count==commands&&!f.Platform.InternetConfirmed,"recovery reused proof or ran command");
+                Throws(delegate{f.Platform.BuildResourceScript(Metric(),"write","automatic=0;metric=55");});
+                f.Results.Enqueue(CaptureJson(10,"192.0.2.20",false,false));NetworkSnapshot next=f.Platform.Capture();
+                Assert(next.StableSeconds==0&&!next.InternetReachabilityVerified,"replacement retained old stability/proof");
+            });
+            Test("unverified worker recovery retains gates and reports bounded reason", delegate
+            {
+                Fake f=new Fake(null,delegate(bool allowed,out string code){code="worker_send_drain_pending";return false;});
+                f.Capture();f.Platform.ConfirmInternetForCurrentTopology();int commands=f.Commands.Count;string message="";
+                try{f.Platform.PrepareExplicitWorkerRecovery(true,true);}catch(InvalidOperationException e){message=e.Message;}
+                Assert(message.Contains("[worker_send_drain_pending]")&&!f.Platform.InternetConfirmed&&f.Commands.Count==commands,"failed recovery lost reason or performed IO");
+                Fake malformed=new Fake(null,delegate(bool allowed,out string code){code="worker_private[value]";return true;});
+                message="";try{malformed.Platform.PrepareExplicitWorkerRecovery(true,true);}catch(InvalidOperationException e){message=e.Message;}
+                Assert(message.Length>0&&!message.Contains("private"),"malformed recovery success/code accepted");
+            });
+            Test("known worker guards propagate through Windows read without losing safe reason", delegate
+            {
+                DualResource[] resources={Metric(),Route("192.0.2.1","10.20.0.50/32")};
+                string[] codes={"worker_command:interface_identity_changed","worker_command:conflicting_destination_route"};
+                for(int i=0;i<resources.Length;i++)
+                {
+                    Fake f=new Fake();f.Capture();f.Results.Enqueue(new DualCommandResult{ExitCode=1,Output="",ErrorCode=codes[i]});
+                    string message="";try{f.Platform.Read(resources[i]);}catch(InvalidOperationException error){message=error.Message;Assert(!(error is DualReadUnavailableException),"guard failure became transient");}
+                    Assert(message.Contains("["+codes[i]+"]"),"specific guard was collapsed into a generic exception type");
+                }
+            });
+            Test("uncertain command timeout preserves safe worker code without classifying transient", delegate
+            {
+                foreach(string code in new[]{"worker_cleanup_pending","worker_timeout:unknown","worker_bad[private]","not_worker_secret"})
+                {
+                    Fake f=new Fake();f.Results.Enqueue(new DualCommandResult{ExitCode=-1,TimedOut=true,ErrorCode=code});string message="";
+                    try{f.Platform.Capture();}catch(DualReadUnavailableException){throw new Exception("uncertain timeout was transient");}catch(InvalidOperationException e){message=e.Message;}
+                    bool safe=code=="worker_cleanup_pending"||code=="worker_timeout:unknown";
+                    Assert(message.Length>0&&(safe?message.Contains("["+code+"]"):!message.Contains(code)),"unsafe or missing timeout code");
+                }
+            });
+            Test("irrelevant physical and virtual adapters do not revoke topology proof", delegate
+            {
+                foreach(bool physical in new[]{true,false})
+                {
+                    Fake f=new Fake();f.Capture();f.Platform.ConfirmInternetForCurrentTopology();f.Capture();
+                    var raw=RawCapture();var extra=AddSpectator(raw);extra["IsPhysical"]=physical;
+                    f.Now=f.Now.AddSeconds(30);f.Results.Enqueue(Json(raw));var first=f.Platform.Capture();
+                    Assert(first.InternetReachabilityVerified&&first.StableSeconds==30&&first.Adapters.Count==3,"spectator appearance revoked proof or vanished from safety snapshot");
+                    extra["IsUp"]=true;extra["Address"]="203.0.113.40";extra["PrefixLength"]=24;
+                    extra["DnsServers"]=new[]{"203.0.113.53"};extra["Index"]=31;
+                    f.Now=f.Now.AddSeconds(30);f.Results.Enqueue(Json(raw));var changed=f.Platform.Capture();
+                    Assert(changed.InternetReachabilityVerified&&changed.StableSeconds==60,"non-egress spectator churn revoked proof");
+                    f.Now=f.Now.AddSeconds(30);f.Results.Enqueue(Json(RawCapture()));
+                    Assert(f.Platform.Capture().InternetReachabilityVerified,"spectator removal revoked proof");
+                }
+            });
+            Test("all selected role network fields still revoke proof", delegate
+            {
+                var changes=new Dictionary<string,object>{
+                    {"Index",11},{"Kind","Other"},{"IsPhysical",false},{"IsUp",false},
+                    {"Address","192.0.2.21"},{"PrefixLength",25},{"Gateway","192.0.2.2"},
+                    {"DnsServers",new[]{"192.0.2.54"}},{"Ipv4RouteSignature","0.0.0.0/0|192.0.2.1|6"}
+                };
+                foreach(int role in new[]{0,1})foreach(var change in changes)
+                {
+                    Fake f=new Fake();f.Capture();f.Platform.ConfirmInternetForCurrentTopology();f.Capture();
+                    var raw=RawCapture();((Dictionary<string,object>)((object[])raw["Adapters"])[role])[change.Key]=change.Value;
+                    f.Now=f.Now.AddSeconds(30);f.Results.Enqueue(Json(raw));var changed=f.Platform.Capture();
+                    Assert(!changed.InternetReachabilityVerified&&changed.StableSeconds==0,"role change ignored: "+role+" "+change.Key);
+                }
+            });
+            Test("new broad IPv4 or IPv6 spectator egress revokes proof", delegate
+            {
+                foreach(string route in new[]{"0.0.0.0/0","0.0.0.0/1","128.0.0.0/1","ipv6"})
+                {
+                    Fake f=new Fake();var raw=RawCapture();var extra=AddSpectator(raw);
+                    f.Results.Enqueue(Json(raw));f.Platform.Capture();f.Platform.ConfirmInternetForCurrentTopology();
+                    f.Results.Enqueue(Json(raw));f.Platform.Capture();
+                    extra["IsUp"]=true;
+                    if(route=="ipv6"){extra["HasIpv6Default"]=true;extra["Ipv6RouteSignature"]="::/0|fe80::1|256|25";}
+                    else extra["Ipv4RouteSignature"]=route+"|203.0.113.1|5";
+                    f.Now=f.Now.AddSeconds(30);f.Results.Enqueue(Json(raw));var changed=f.Platform.Capture();
+                    Assert(!changed.InternetReachabilityVerified&&changed.StableSeconds==0,"spectator egress ignored: "+route);
+                    if(route=="ipv6")Assert(!changed.Ipv6SafetyVerified,"foreign IPv6 safety weakened");
+                }
+            });
+            Test("existing non-role default exit remains topology bound", delegate
+            {
+                Fake f=new Fake();var raw=RawCapture();var extra=AddSpectator(raw);
+                extra["IsUp"]=true;extra["Address"]="203.0.113.40";
+                extra["Ipv4RouteSignature"]="0.0.0.0/0|203.0.113.1|100";
+                f.Results.Enqueue(Json(raw));f.Platform.Capture();f.Platform.ConfirmInternetForCurrentTopology();
+                f.Results.Enqueue(Json(raw));f.Platform.Capture();extra["Address"]="203.0.113.41";
+                f.Now=f.Now.AddSeconds(30);f.Results.Enqueue(Json(raw));
+                Assert(!f.Platform.Capture().InternetReachabilityVerified,"non-role exit address ignored");
+            });
+            Test("default membership changes revoke proof independently of adapter set", delegate
+            {
+                Fake f=new Fake();f.Capture();f.Platform.ConfirmInternetForCurrentTopology();f.Capture();
+                var raw=RawCapture();raw["Defaults"]=new[]{new{Id=Internet,Cost=10L}};
+                f.Now=f.Now.AddSeconds(30);f.Results.Enqueue(Json(raw));var changed=f.Platform.Capture();
+                Assert(!changed.InternetReachabilityVerified&&changed.StableSeconds==0,"default member removal ignored");
+            });
+            Test("expected IPv4 metric writes preserve proof but changed winning exit remains visible", delegate
+            {
+                Fake f=new Fake();f.Capture();f.Platform.ConfirmInternetForCurrentTopology();f.Capture();
+                var raw=RawCapture();((Dictionary<string,object>)((object[])raw["Adapters"])[0])["Metric"]=1;
+                ((Dictionary<string,object>)((object[])raw["Adapters"])[0])["Automatic"]=0;
+                raw["Defaults"]=new[]{new{Id=Corp,Cost=6L},new{Id=Internet,Cost=10L}};
+                f.Now=f.Now.AddSeconds(30);f.Results.Enqueue(Json(raw));var changed=f.Platform.Capture();
+                Assert(changed.InternetReachabilityVerified&&changed.StableSeconds==30&&!changed.ExternalDefaultPreferred,"metric ownership/egress confused with topology");
+            });
+            Test("active tunnel proxy and foreign DNS policy each revoke proof", delegate
+            {
+                foreach(string field in new[]{"SystemProxyActive","TunnelActive","OtherDnsPolicyPresent"})
+                {
+                    Fake f=new Fake();f.Capture();f.Platform.ConfirmInternetForCurrentTopology();f.Capture();
+                    var raw=RawCapture();raw[field]=true;f.Now=f.Now.AddSeconds(30);f.Results.Enqueue(Json(raw));
+                    var changed=f.Platform.Capture();Assert(!changed.InternetReachabilityVerified&&changed.StableSeconds==0,"conflict did not revoke: "+field);
+                }
+            });
+            Test("missing or malformed IPv4 egress evidence fails closed", delegate
+            {
+                foreach(object evidence in new object[]{null,42,"0.0.0.0/0|not-an-address|5","0.0.0.0/0|192.0.2.1|-1","10.0.0.0/8|192.0.2.1|5"})
+                {
+                    Fake f=new Fake();var raw=RawCapture();var a=(Dictionary<string,object>)((object[])raw["Adapters"])[0];
+                    if(evidence==null)a.Remove("Ipv4RouteSignature");else a["Ipv4RouteSignature"]=evidence;
+                    f.Results.Enqueue(Json(raw));Throws(delegate{f.Platform.Capture();});
+                }
+            });
             Test("construction is inert and injected scope is stable", delegate { Fake f = new Fake(); Assert(f.Commands.Count == 0 && f.Platform.ScopeIdentity == "fake-machine-user", "construction performed IO"); });
             Test("capture gates remain unconfirmed and IPv6 unverified", delegate
             { Fake f = new Fake(); f.Results.Enqueue(CaptureJson(10,"192.0.2.20",true,true)); NetworkSnapshot s=f.Platform.Capture(); Assert(!s.CorporateAdmissionVerified&&!s.DualConnectionAllowed&&!s.InternetReachabilityVerified&&!s.Ipv6SafetyVerified&&s.SystemProxyActive&&s.Adapters[0].HasIpv6Default,"invented confirmation"); });
@@ -191,12 +351,12 @@ namespace FastLinkDirectTool.Tests
             Test("capture script is read-only and never prints credentials", delegate
             { string s=DualNetworkWindowsPlatform.BuildCaptureScript(new string[0]);scripts.Add(s);foreach(string bad in new[]{"Set-Net","New-Net","Remove-Net","Add-Dns","Stop-Process","Start-Process","ProxyServer","password","Credential"})Assert(s.IndexOf(bad,StringComparison.OrdinalIgnoreCase)<0,"unexpected capture capability "+bad);Assert(s.Contains("Get-NetAdapter -Physical")&&s.Contains("PhysicalAdapter=True")&&s.Contains("Get-DnsClientNrptPolicy -Effective"),"incomplete physical/policy snapshot"); });
             Test("generic virtual broad routes and IPv6 are present in read-only capture logic", delegate
-            { string s=DualNetworkWindowsPlatform.BuildCaptureScript(new string[0]);Assert(s.Contains("'0.0.0.0/0','0.0.0.0/1','128.0.0.0/1'")&&s.Contains("$physicalIds -notcontains")&&s.Contains("$broad -contains"),"generic split default not checked");Assert(s.Contains("Kind='Other'")&&s.Contains("HasIpv6Default=$true")&&s.Contains("IsPhysical=$false"),"virtual IPv6 evidence omitted"); });
+            { string s=DualNetworkWindowsPlatform.BuildCaptureScript(new string[0]);Assert(s.Contains("'0.0.0.0/0','0.0.0.0/1','128.0.0.0/1'")&&s.Contains("$physicalIds -notcontains")&&s.Contains("$broad -contains"),"generic split default not checked");Assert(s.Contains("Kind='Other'")&&s.Contains("HasIpv6Default=$v6")&&s.Contains("IsPhysical=$false")&&s.Contains("Ipv4RouteSignature=$signature4"),"virtual broad egress evidence omitted"); });
             Test("nonphysical IPv6 evidence stays blocked and non-selectable", delegate
             {
                 Fake f=new Fake();DualCommandResult original=CaptureJson(10,"192.0.2.20",false,false);
                 Dictionary<string,object> raw=(Dictionary<string,object>)new JavaScriptSerializer().DeserializeObject(original.Output.Substring("DUAL_JSON:".Length));
-                List<object> adapters=((object[])raw["Adapters"]).ToList();adapters.Add(new {Id="44444444-4444-4444-4444-444444444444",Name="Generic Adapter",Index=30,Kind="Other",IsUp=true,IsPhysical=false,Address="",PrefixLength=0,Gateway="",DnsServers=new string[0],HasIpv6Default=true,Ipv6RouteSignature="::/0|fe80::1|256|25",Metric=0,Automatic=0});
+                List<object> adapters=((object[])raw["Adapters"]).ToList();adapters.Add(new {Id="44444444-4444-4444-4444-444444444444",Name="Generic Adapter",Index=30,Kind="Other",IsUp=true,IsPhysical=false,Address="",PrefixLength=0,Gateway="",DnsServers=new string[0],Ipv4RouteSignature="",HasIpv6Default=true,Ipv6RouteSignature="::/0|fe80::1|256|25",Metric=0,Automatic=0});
                 raw["Adapters"]=adapters;raw["TunnelActive"]=true;f.Results.Enqueue(Json(raw));NetworkSnapshot s=f.Platform.Capture();
                 Assert(s.TunnelActive&&s.Adapters.Count(a=>a.IsPhysical)==2&&s.Adapters.Any(a=>!a.IsPhysical&&a.HasIpv6Default),"virtual evidence lost or offered as physical role");
             });
@@ -266,7 +426,7 @@ namespace FastLinkDirectTool.Tests
                 t.Observe("read.Nrpt",12,true,false);now=29999;t.Observe("read.Route4",20,true,false);
                 Assert(events.Count==0,"success logged per command");now=30000;t.Observe("capture",30,true,false);
                 Assert(events.Count==1&&(int)events[0]["command_count"]==3&&(long)events[0]["command_total_ms"]==62,"bad window totals");
-                Assert(events[0].Count==9&&!events[0].ContainsKey("script")&&!events[0].ContainsKey("error"),"unsafe timing fields");
+                Assert(events[0].Count==13&&!events[0].ContainsKey("script")&&!events[0].ContainsKey("error"),"unsafe timing fields");
                 Assert((string)events[0]["command_max_operation"]=="capture"&&((Dictionary<string,long>)events[0]["operation_total_ms"])["read.Nrpt"]==12,"per-operation cost missing");
             });
             Test("timing failure reporting is bounded and unknown operation text is discarded", delegate
@@ -285,6 +445,87 @@ namespace FastLinkDirectTool.Tests
                 var p=new DualNetworkWindowsPlatform(delegate(string s,int timeout){return Value(null);},delegate{return true;},delegate{return DateTime.UtcNow;},"fixture",
                     delegate(IDictionary<string,object> e){throw new Exception("sink offline");});
                 Assert(p.Read(Nrpt())==null,"observer changed result");
+            });
+            Test("timing reports operation failures and fixed capture and topology categories only", delegate
+            {
+                long now=0;var events=new List<IDictionary<string,object>>();
+                var t=new DualCommandTiming(delegate(IDictionary<string,object> data){events.Add(data);},delegate{return now;});
+                t.ObserveNetworkChanges(new[]{"dns_servers","dns_servers","ipv4_egress","secret.example.test"});
+                t.ObserveCaptureFailure("decode");t.ObserveCaptureFailure("private script or exception");
+                t.Observe("capture",15,false,true);
+                var e=events.Single();
+                Assert(((Dictionary<string,long>)e["operation_error_counts"])["capture"]==1&&((Dictionary<string,long>)e["operation_timeout_counts"])["capture"]==1,"failed operation identity missing");
+                var changes=(Dictionary<string,long>)e["network_change_counts"];
+                Assert(changes["dns_servers"]==1&&changes["ipv4_egress"]==1&&changes["other"]==1,"network classification missing or unbounded");
+                var stages=(Dictionary<string,long>)e["capture_failure_stage_counts"];
+                Assert(stages["decode"]==1&&stages["other"]==1,"capture stage missing");
+                string json=new JavaScriptSerializer().Serialize(e);
+                Assert(!json.Contains("secret")&&!json.Contains("private"),"non-allowlisted text retained");
+                now=30000;t.Observe("read.Route4",10,true,false);
+                Assert(((Dictionary<string,long>)events[1]["network_change_counts"]).Count==0&&((Dictionary<string,long>)events[1]["operation_error_counts"]).Count==0,"old counters leaked into next window");
+            });
+            Test("capture diagnostics distinguish command decode adapter and default stages", delegate
+            {
+                foreach(string stage in new[]{"command","decode","adapters","default_egress"})
+                using(var done=new System.Threading.ManualResetEventSlim(false))
+                {
+                    IDictionary<string,object> received=null;
+                    Fake f=new Fake(delegate(IDictionary<string,object> e){received=e;done.Set();});
+                    DualCommandResult input;
+                    if(stage=="command")input=new DualCommandResult{ExitCode=1,ErrorCode="worker_command:RuntimeException"};
+                    else if(stage=="decode")input=new DualCommandResult{Output="private invalid data"};
+                    else
+                    {
+                        var raw=RawCapture();
+                        if(stage=="adapters")((Dictionary<string,object>)((object[])raw["Adapters"])[0])["Index"]=0;
+                        else raw["Defaults"]=new[]{new{Id=Internet,Cost=-1L}};
+                        input=Json(raw);
+                    }
+                    f.Results.Enqueue(input);Throws(delegate{f.Platform.Capture();});
+                    Assert(done.Wait(2000),"capture diagnostic missing");
+                    Assert(((Dictionary<string,long>)received["capture_failure_stage_counts"])[stage]==1,"wrong capture failure stage");
+                    Assert(((Dictionary<string,long>)received["operation_error_counts"])["capture"]==1,"capture failure omitted");
+                    Assert(!new JavaScriptSerializer().Serialize(received).Contains("private"),"capture body logged");
+                }
+            });
+            Test("capture failure envelopes remain fail closed and sanitize unknown or malformed stages", delegate
+            {
+                foreach(object stage in new object[]{"ipv4_routes","nrpt_effective","private exception body",new[]{"malformed"},null})
+                using(var done=new System.Threading.ManualResetEventSlim(false))
+                {
+                    IDictionary<string,object> received=null;
+                    Fake f=new Fake(delegate(IDictionary<string,object> e){received=e;done.Set();});
+                    f.Capture();f.Platform.ConfirmInternetForCurrentTopology();f.Capture();
+                    // Even a complete-looking snapshot cannot override a failure marker.
+                    var raw=RawCapture();raw["CaptureFailureStage"]=stage;f.Results.Enqueue(Json(raw));
+                    try { f.Platform.Capture();throw new Exception("failure envelope accepted"); }
+                    catch(DualCaptureException error){Assert(!error.Message.Contains("private")&&!error.Message.Contains("malformed"),"unsafe stage exposed");}
+                    Assert(done.Wait(2000),"failure envelope not diagnosed");
+                    string expected=stage as string;
+                    if(expected!="ipv4_routes"&&expected!="nrpt_effective")expected="other";
+                    Assert(((Dictionary<string,long>)received["capture_failure_stage_counts"])[expected]==1,"failure stage was not safe");
+                    f.Results.Enqueue(CaptureJson(10,"192.0.2.20",false,false));
+                    Assert(!f.Platform.Capture().InternetReachabilityVerified,"failure envelope retained or revived proof");
+                    string json=new JavaScriptSerializer().Serialize(received);
+                    Assert(!json.Contains("private")&&!json.Contains("malformed")&&!json.Contains("192.0.2"),"failure body leaked");
+                }
+            });
+            Test("platform reports changed network field without private values", delegate
+            {
+                using(var done=new System.Threading.ManualResetEventSlim(false))
+                {
+                    IDictionary<string,object> received=null;
+                    Fake f=new Fake(delegate(IDictionary<string,object> e){received=e;done.Set();});
+                    f.Capture();var raw=RawCapture();
+                    ((Dictionary<string,object>)((object[])raw["Adapters"])[0])["DnsServers"]=new[]{"192.0.2.99"};
+                    f.Results.Enqueue(Json(raw));f.Platform.Capture();
+                    f.Results.Enqueue(new DualCommandResult{ExitCode=1});Throws(delegate{f.Platform.Capture();});
+                    Assert(done.Wait(2000),"aggregate diagnostic missing");
+                    var changes=(Dictionary<string,long>)received["network_change_counts"];
+                    Assert(changes.Count==1&&changes["dns_servers"]==1,"changed network field not identified");
+                    string json=new JavaScriptSerializer().Serialize(received);
+                    Assert(!json.Contains("192.0.2")&&!json.Contains(Corp)&&!json.Contains("DnsServers"),"private topology values logged");
+                }
             });
             Test("malformed command output is counted as unverified without exporting text", delegate
             {
@@ -378,6 +619,36 @@ namespace FastLinkDirectTool.Tests
             { Fake f=new Fake();f.Capture();DualResource r=Route("192.0.2.1","10.20.0.50/32");f.Results.Enqueue(Value("metric=99"));Assert(f.Platform.Read(r)=="metric=99","route metric lost");int n=f.Commands.Count;Throws(delegate{f.Platform.Write(r,"metric=1");});Assert(f.Commands.Count==n,"existing route overwritten"); });
             Test("route reads and writes reject a competing exact destination", delegate
             { Fake f=new Fake();f.Capture();DualResource r=Route("192.0.2.1","10.20.0.50/32");f.Results.Enqueue(Value(null));f.Platform.Read(r);string read=f.Commands.Last();Assert(read.Contains("conflicting_destination_route")&&read.Contains("$_.InterfaceIndex -ne $ix -or $_.NextHop -ne $next"),"other paths were ignored");string write=f.Platform.BuildResourceScript(r,"write","metric=1");scripts.Add(write);Assert(write.Contains("conflicting_destination_route"),"write race missed competing path"); });
+            Test("cleanup observation accepts only routes and never touches other resources", delegate
+            {
+                Fake f=new Fake();Throws(delegate{f.Platform.ReadForCleanup(Metric());});Throws(delegate{f.Platform.ReadForCleanup(Nrpt());});
+                Assert(f.Commands.Count==0,"cleanup observation widened to unrelated resources");
+            });
+            Test("cleanup route read preserves identity exact-tuple and duplicate guards without foreign-route takeover", delegate
+            {
+                Fake f=new Fake();f.Capture();DualResource r=Route("192.0.2.1","10.20.0.50/32");
+                f.Results.Enqueue(Value("metric=1"));Assert(f.Platform.ReadForCleanup(r)=="metric=1","cleanup value lost");
+                string s=f.Commands.Last();
+                Assert(s.Contains("interface_identity_changed")&&s.Contains("physical_identity_unverified")&&s.Contains("ambiguous_exact_route"),"cleanup identity/ambiguity guard weakened");
+                Assert(s.Contains("-InterfaceIndex $ix")&&s.Contains("$_.DestinationPrefix -eq $destination -and $_.NextHop -eq $next"),"cleanup did not pin exact tuple");
+                Assert(!s.Contains("conflicting_destination_route")&&!s.Contains("New-NetRoute")&&!s.Contains("Remove-NetRoute")&&!s.Contains("Set-Net"),"cleanup read mutated or rejected unrelated route");
+                f.Results.Enqueue(Value(null));f.Platform.Remove(r);string remove=f.Commands.Last();
+                Assert(remove.Contains("route_concurrent_change")&&remove.Contains("$r[0] | Remove-NetRoute")&&remove.Contains("'metric=1'"),"remove lost observed metric or exact object");
+                f.Results.Enqueue(Value(null));Assert(f.Platform.ReadForCleanup(r)==null,"post-cleanup absence was not read back");
+                f.Results.Enqueue(Value(null));f.Platform.Read(r);Assert(f.Commands.Last().Contains("conflicting_destination_route"),"cleanup leaked relaxation into normal read");
+            });
+            Test("cleanup observation cannot relax a subsequent write", delegate
+            {
+                Fake f=new Fake();f.Capture();DualResource r=Route("192.0.2.1","10.20.0.50/32");f.Results.Enqueue(Value(null));f.Platform.ReadForCleanup(r);
+                string write=f.Platform.BuildResourceScript(r,"write","metric=1");scripts.Add(write);
+                Assert(write.Contains("conflicting_destination_route")&&write.Contains("existing_route_not_owned")&&write.Contains("interface_address_changed"),"cleanup authorized conflicting mutation");
+            });
+            Test("cold cleanup route read captures physical binding without network mutation", delegate
+            {
+                Fake f=new Fake();f.Results.Enqueue(CaptureJson(10,"192.0.2.20",false,false));f.Results.Enqueue(Value(null));
+                Assert(f.Platform.ReadForCleanup(Route("192.0.2.1","10.20.0.50/32"))==null&&f.Commands.Count==2,"cold cleanup did not bind identity");
+                Assert(!f.Commands.Any(s=>s.Contains("New-NetRoute")||s.Contains("Remove-NetRoute")||s.Contains("Set-NetIPInterface")),"cold cleanup mutated network");
+            });
             Test("malformed value envelope is never treated as absence", delegate
             { Fake f=new Fake();f.Results.Enqueue(new DualCommandResult{Output="DUAL_JSON:{}"});Throws(delegate{f.Platform.Read(Nrpt());}); });
             Test("route removal binds exact tuple and observed metric", delegate
@@ -426,8 +697,85 @@ namespace FastLinkDirectTool.Tests
             }
         }
 
+        // Every network-named command used by a generated resource script is
+        // shadowed by an in-memory function. This exercises the real PowerShell
+        // language/worker path without importing or invoking network cmdlets.
+        private static string MockRouteEnvironment(bool ownRoute)
+        {
+            return @"
+$mockState=@{Removed=0;Routes=@()};
+" + (ownRoute ? "$mockState.Routes+=@([pscustomobject]@{InterfaceIndex=10;DestinationPrefix='10.20.0.50/32';NextHop='192.0.2.1';RouteMetric=1});\n" : "") + @"
+$mockState.Routes+=@([pscustomobject]@{InterfaceIndex=30;DestinationPrefix='10.20.0.50/32';NextHop='198.51.100.1';RouteMetric=42});
+$mockState.Routes+=@([pscustomobject]@{InterfaceIndex=10;DestinationPrefix='0.0.0.0/0';NextHop='192.0.2.1';RouteMetric=5});
+function Get-NetAdapter {[CmdletBinding()]param([switch]$Physical) [pscustomobject]@{InterfaceGuid=[guid]'11111111-1111-1111-1111-111111111111';ifIndex=10;Status='Up'}}
+function Get-CimInstance {[CmdletBinding()]param($ClassName,$Filter) [pscustomobject]@{GUID='{11111111-1111-1111-1111-111111111111}';InterfaceIndex=10}}
+function Get-NetRoute {[CmdletBinding()]param($AddressFamily,$InterfaceIndex,$PolicyStore) if($PSBoundParameters.ContainsKey('InterfaceIndex')){@($mockState.Routes|Where-Object InterfaceIndex -eq $InterfaceIndex)}else{@($mockState.Routes)}}
+function Get-NetIPAddress {[CmdletBinding()]param($InterfaceIndex,$AddressFamily,$PolicyStore) [pscustomobject]@{IPAddress='192.0.2.20';PrefixLength=24;AddressState='Preferred'}}
+function Get-DnsClientServerAddress {[CmdletBinding()]param($InterfaceIndex,$AddressFamily) [pscustomobject]@{ServerAddresses=@('192.0.2.53')}}
+function Remove-NetRoute {[CmdletBinding()]param([Parameter(ValueFromPipeline=$true)]$InputObject,[switch]$Confirm) process {
+ if($InputObject.InterfaceIndex -ne 10 -or $InputObject.DestinationPrefix -cne '10.20.0.50/32' -or $InputObject.NextHop -cne '192.0.2.1'){throw 'mock_unowned_remove'};
+ $mockState.Removed++;$mockState.Routes=@($mockState.Routes|Where-Object {-not($_.InterfaceIndex -eq $InputObject.InterfaceIndex -and $_.DestinationPrefix -ceq $InputObject.DestinationPrefix -and $_.NextHop -ceq $InputObject.NextHop)})
+}}
+function New-NetRoute {throw 'mock_unexpected_write'}
+function Set-NetIPInterface {throw 'mock_unexpected_metric'}
+";
+        }
+
         private static void WorkerTests()
         {
+            Test("real mocked route scripts reproduce competing-path cleanup failure without relaxing activation", delegate
+            {
+                Fake f=new Fake();f.Capture();DualResource route=Route("192.0.2.1","10.20.0.50/32");
+                f.Results.Enqueue(Value(null));f.Platform.Read(route);string strict=f.Commands.Last();
+                f.Results.Enqueue(Value(null));f.Platform.ReadForCleanup(route);string cleanup=f.Commands.Last();
+                string write=f.Platform.BuildResourceScript(route,"write","metric=1");
+                using(DualPowerShellWorker w=new DualPowerShellWorker())
+                {
+                    DualCommandResult normal=w.Execute(MockRouteEnvironment(false)+strict,10000);
+                    Assert(normal.ExitCode!=0&&normal.Output.Length==0,"normal read accepted a foreign competing route");
+                    DualCommandResult absent=w.Execute(MockRouteEnvironment(false)+cleanup,10000);
+                    Assert(absent.ExitCode==0&&absent.Output.Contains("\"Value\":null"),"cleanup could not verify owned tuple absent beside foreign route: "+absent.ErrorCode);
+                    DualCommandResult add=w.Execute(MockRouteEnvironment(false)+write,10000);
+                    Assert(add.ExitCode!=0&&add.Output.Length==0,"cleanup observation permitted a competing add");
+                }
+            });
+            Test("real mocked cleanup removes only owned tuple and preserves competing route", delegate
+            {
+                Fake f=new Fake();f.Capture();DualResource route=Route("192.0.2.1","10.20.0.50/32");
+                f.Results.Enqueue(Value("metric=1"));f.Platform.ReadForCleanup(route);string cleanup=f.Commands.Last();
+                string remove=f.Platform.BuildResourceScript(route,"remove",null);
+                string proof="\nif($mockState.Removed -ne 1 -or @($mockState.Routes|Where-Object {$_.InterfaceIndex -eq 30 -and $_.RouteMetric -eq 42}).Count -ne 1 -or @($mockState.Routes|Where-Object DestinationPrefix -eq '0.0.0.0/0').Count -ne 1){throw 'mock_preservation_failed'};Write-Output 'MOCK_ONLY_OWNED_REMOVED';";
+                using(DualPowerShellWorker w=new DualPowerShellWorker())
+                {
+                    DualCommandResult result=w.Execute(MockRouteEnvironment(true)+cleanup+remove+cleanup+proof,10000);
+                    Assert(result.ExitCode==0&&result.Output.Contains("MOCK_ONLY_OWNED_REMOVED"),"precise cleanup failed: "+result.ErrorCode);
+                }
+            });
+            Test("real mocked cleanup still rejects missing identity hardware query failures and exact duplicates", delegate
+            {
+                Fake f=new Fake();f.Capture();DualResource route=Route("192.0.2.1","10.20.0.50/32");
+                f.Results.Enqueue(Value("metric=1"));f.Platform.ReadForCleanup(route);string cleanup=f.Commands.Last();
+                foreach(string change in new[]{
+                    "function Get-NetAdapter {[CmdletBinding()]param([switch]$Physical) @()};\n",
+                    "function Get-CimInstance {[CmdletBinding()]param($ClassName,$Filter) @()};\n",
+                    "$mockState.Routes+=@($mockState.Routes[0]);\n",
+                    "function Get-NetRoute {[CmdletBinding()]param($AddressFamily,$InterfaceIndex,$PolicyStore) throw 'mock_query_failure'};\n"})
+                using(DualPowerShellWorker w=new DualPowerShellWorker())
+                {
+                    DualCommandResult result=w.Execute(MockRouteEnvironment(true)+change+cleanup,10000);
+                    Assert(result.ExitCode!=0&&result.Output.Length==0,"uncertain cleanup observation was accepted");
+                }
+            });
+            Test("real mocked cleanup metric race cannot remove a modified tuple", delegate
+            {
+                Fake f=new Fake();f.Capture();DualResource route=Route("192.0.2.1","10.20.0.50/32");
+                f.Results.Enqueue(Value("metric=1"));f.Platform.ReadForCleanup(route);string remove=f.Platform.BuildResourceScript(route,"remove",null);
+                using(DualPowerShellWorker w=new DualPowerShellWorker())
+                {
+                    DualCommandResult result=w.Execute(MockRouteEnvironment(true)+"$mockState.Routes[0].RouteMetric=99;\n"+remove,10000);
+                    Assert(result.ExitCode!=0&&result.Output.Length==0,"changed metric route was removed");
+                }
+            });
             Test("worker creation and invalid inputs do not launch a process", delegate
             { using(DualPowerShellWorker w=new DualPowerShellWorker()){Assert(w.StartedProcessCount==0,"eager child");Throws(delegate{w.Execute(new string(' ',65537),1000);});Throws(delegate{w.Execute("1",0);});Assert(w.StartedProcessCount==0,"invalid input spawned worker");} });
             Test("worker reuses one process and preserves Unicode", delegate

@@ -35,12 +35,29 @@ namespace FastLinkDirectTool.Modes
         public List<AdapterSnapshot> Adapters { get; set; }
         public bool SystemProxyActive { get; set; }
         public bool TunnelActive { get; set; }
+        // True only when the VPN-like adapter owns a broad default route
+        // (0.0.0.0/0, /1). A split-tunnel VPN that installs precise /32 routes
+        // leaves the physical default exit intact, so a dual-network split can
+        // coexist with it.
+        // Nullable on purpose: null means "not established", which must block
+        // exactly like a default-owning tunnel. Only an explicit false, written
+        // by a capture that actually inspected the IPv4 table, may relax the
+        // rule. That keeps a stale producer or a failed read from silently
+        // widening what this planner accepts.
+        public bool? TunnelOwnsDefaultRoute { get; set; }
         public bool CleanupPending { get; set; }
         public bool OtherDnsPolicyPresent { get; set; }
         public bool CorporateAdmissionVerified { get; set; }
         public bool DualConnectionAllowed { get; set; }
         public bool InternetReachabilityVerified { get; set; }
         public bool ExternalDefaultPreferred { get; set; }
+        // True when the adapter that should carry unlisted traffic is the
+        // lowest-cost default exit. In a "default via Wi-Fi" deployment that is
+        // the corporate link; ExternalDefaultPreferred keeps its original
+        // meaning (the wired link is preferred) so older callers are unaffected.
+        // Callers set whichever one matches their rules and the planner checks
+        // only the relevant one.
+        public bool DefaultExitVerified { get; set; }
         public bool Ipv6SafetyVerified { get; set; }
         public int StableSeconds { get; set; }
         public NetworkSnapshot() { Adapters = new List<AdapterSnapshot>(); }
@@ -245,7 +262,12 @@ namespace FastLinkDirectTool.Modes
                 if (!PlanningValidation.TryRule(rule, out parsed, out error)) return Reject("规则无效：" + error);
                 if (parsed.Pattern.Matches(normalizedHost.Text)) matches.Add(parsed);
             }
-            RuleTarget target = RuleTarget.Internet;
+            // Unlisted hosts go to the corporate (Wi-Fi) link by default. The operator's
+            // rules are an exception list: Wi-Fi is the normal path and reaches
+            // ordinary public sites, while the wired link exists for the rules that
+            // are explicitly classified as Internet. Defaulting to Internet here
+            // would send every unclassified name out the wired link instead.
+            RuleTarget target = RuleTarget.Corporate;
             if (matches.Count > 0)
             {
                 int exactRank = matches.Max(delegate(ParsedModeRule p) { return p.ExactRank; });
@@ -257,7 +279,7 @@ namespace FastLinkDirectTool.Modes
                 target = targets[0];
                 if (target == RuleTarget.Review) return Reject("命中的规则尚未确认公司或外网目标。");
             }
-            RouteDecision decision = new RouteDecision { Target = target, Reason = matches.Count == 0 ? "未命中规则，使用外网默认出口。" : "已按精确域名及固定后缀具体程度选择目标。" };
+            RouteDecision decision = new RouteDecision { Target = target, Reason = matches.Count == 0 ? "未命中规则，使用公司默认出口。" : "已按精确域名及固定后缀具体程度选择目标。" };
             foreach (string text in resolvedAddresses ?? new List<string>())
             {
                 uint value; string canonical;
@@ -544,13 +566,31 @@ namespace FastLinkDirectTool.Modes
             LinkKind internetKind = request.Mode == WorkMode.WiredCorporateWifiInternet ? LinkKind.Wifi : LinkKind.Ethernet;
             if (!corporate.IsPhysical || !internet.IsPhysical || corporate.Kind != corporateKind || internet.Kind != internetKind)
                 plan.Blockers.Add("指定接口必须为此模式要求的物理有线/Wi-Fi，虚拟接口或类型不匹配不可用。");
-            if (snapshot.SystemProxyActive || snapshot.TunnelActive) plan.Blockers.Add("检测到系统代理或隧道；不会关闭、改写或绕开现有代理。");
+            // A system proxy is never touched. A tunnel always blocks unless the capture
+            // positively established that it does NOT own the default exit: an
+            // unset/unknown value is treated exactly like a default-owning tunnel.
+            bool tunnelBlocks = snapshot.TunnelActive && snapshot.TunnelOwnsDefaultRoute != false;
+            if (snapshot.SystemProxyActive || tunnelBlocks)
+                plan.Blockers.Add("检测到系统代理或隧道；不会关闭、改写或绕开现有代理。");
+            else if (snapshot.TunnelActive)
+            {
+                plan.Warnings.Add("检测到仅按精确路由分流的 VPN（未接管默认出口）；规则与它各自管理自己的目标，不会关闭或改写它。");
+                plan.Warnings.Add("该 VPN 若在运行期间改为接管默认出口或增减路由，下次核验将重新阻断，不会自动关闭它。");
+            }
             if (snapshot.CleanupPending) plan.Blockers.Add("原模式尚有待完成清理，禁止规划切换。");
             if (snapshot.OtherDnsPolicyPresent) plan.Blockers.Add("存在非本工具 DNS 策略，禁止覆盖企业或其他软件策略。");
             if (!preparation && !snapshot.CorporateAdmissionVerified) plan.Blockers.Add("公司网络准入尚未确认。");
             if (!snapshot.DualConnectionAllowed) plan.Blockers.Add("公司是否允许双网同时连接尚未确认。");
+            // Which link carries unlisted traffic differs per deployment: the
+            // default exit must be the one the operator's rules imply. This is
+            // reported rather than assumed, and a missing proof still blocks.
             if (!snapshot.InternetReachabilityVerified) plan.Blockers.Add("指定外网接口的外网可用性尚未确认。");
-            if (!preparation && !snapshot.ExternalDefaultPreferred) plan.Blockers.Add("尚未确认外网接口为首选默认出口，不能保证通信不中断。");
+            // The adapter that must carry unlisted traffic depends on the deployment:
+            // "default via Wi-Fi" (this operator's rules) or the older "default via
+            // wired". Accept a proof for either so one build serves both, and never
+            // treat an unproven topology as ready.
+            if (!preparation && !snapshot.DefaultExitVerified && !snapshot.ExternalDefaultPreferred)
+                plan.Blockers.Add("尚未确认默认出口，不能保证未分类流量走对线路。");
             if (snapshot.StableSeconds < 8) plan.Blockers.Add("所选网络尚未稳定至少 8 秒。");
             string ipv6Blocker = Ipv6CompatibilityBlocker(request, snapshot);
             if (ipv6Blocker != null) plan.Blockers.Add(ipv6Blocker);

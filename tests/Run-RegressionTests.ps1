@@ -169,9 +169,21 @@ try {
         Assert-True ($result.Failed -and $applyMarker -notin $result.Output) ('Large-rule readback incorrectly accepted ' + $scenario)
         Write-Output ('PASS large-rule apply rejects ' + $scenario + ' without a success marker')
     }
+    # Handoff ledger tooling. Runs in throwaway temp roots and never touches the
+    # real repository ledger, the helper process or any network state.
+    $handoffSuite = Join-Path $PSScriptRoot 'Run-HandoffStateTests.ps1'
+    Assert-True (Test-Path -LiteralPath $handoffSuite) 'Handoff ledger test suite is missing.'
+    $handoffOutput = @(& $handoffSuite)
+    $handoffCode = $LASTEXITCODE
+    $handoffOutput | Write-Output
+    Assert-True ($handoffCode -eq 0) 'Handoff ledger tests failed.'
+    $handoffCountLine = @($handoffOutput | Where-Object { $_ -match '^HANDOFF_TESTS_OK [0-9]+$' })[-1]
+    Assert-True ([bool]$handoffCountLine) 'Missing handoff test-count evidence.'
+    $handoffTests = [int]($handoffCountLine -replace '^HANDOFF_TESTS_OK ', '')
+
     $countLine = @($testOutput | Where-Object { $_ -match '^C_SHARP_TESTS_OK [0-9]+$' })[-1]
     Assert-True ([bool]$countLine) 'Missing C# test-count evidence.'
-    $totalTests = [int]($countLine -replace '^C_SHARP_TESTS_OK ', '') + 9
+    $totalTests = [int]($countLine -replace '^C_SHARP_TESTS_OK ', '') + 9 + $handoffTests
     Write-Output ("ALL_REGRESSION_TESTS_OK {0} (no live DNS or route operations)" -f $totalTests)
 }
 finally {

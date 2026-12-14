@@ -18,8 +18,8 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using System.Xml;
 
-[assembly: AssemblyVersion("2.6.10.0")]
-[assembly: AssemblyFileVersion("2.6.10.0")]
+[assembly: AssemblyVersion("2.6.15.0")]
+[assembly: AssemblyFileVersion("2.6.15.0")]
 
 namespace FastLinkDirectTool
 {
@@ -59,6 +59,14 @@ namespace FastLinkDirectTool
                 bool prepareNetworkMode = !autoStartLaunch && openNetworkMode && args.Any(value => string.Equals(value, "--prepare-network-mode", StringComparison.OrdinalIgnoreCase));
                 using (MainForm form = new MainForm(autoStartLaunch, openNetworkMode, prepareNetworkMode))
                 {
+                    // Safety net for abnormal termination only. A helper-owned
+                    // NRPT rule pointing at 127.0.0.1 is a resolver instruction:
+                    // if this process disappears while those rules remain, every
+                    // listed name loses DNS and the machine looks "offline".
+                    // Normal exit cleans up properly through the runtime; this
+                    // handler exists purely for the crash/kill path.
+                    AppDomain.CurrentDomain.ProcessExit += delegate { EmergencyDnsFallback(); };
+                    AppDomain.CurrentDomain.UnhandledException += delegate { EmergencyDnsFallback(); };
                     // Ensure BeginInvoke can queue safely even before Run starts
                     // pumping messages. This does not show or initialize a mode.
                     IntPtr mainHandle = form.Handle;
@@ -67,6 +75,53 @@ namespace FastLinkDirectTool
                         Application.Run(form);
                 }
             }
+        }
+
+        // Last-resort DNS recovery for the abnormal-exit path only.
+        //
+        // While a dual session runs, this tool installs NRPT rules whose name
+        // servers are 127.0.0.1 and answers them from its own listener. If the
+        // process dies without cleaning up, those rules survive but nothing is
+        // listening, so every listed name fails to resolve and the machine
+        // appears to have lost all networking. The normal Stop/exit path
+        // already removes them in the correct order; this only covers the case
+        // where that path never ran.
+        //
+        // Deliberately narrow: it removes a rule only when it points at loopback
+        // AND carries this tool's ownership marker. Rules belonging to a VPN,
+        // the company or another application are never touched, and no global
+        // DNS setting is changed.
+        private static void EmergencyDnsFallback()
+        {
+            try
+            {
+                // Run the cleanup out-of-process. The application does not
+                // reference System.Management.Automation, and shelling out keeps
+                // this crash path free of any assembly-loading failure.
+                string script =
+                    "$p='FastLinkDirectTool.DualNetwork:';" +
+                    "foreach($r in @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue)){" +
+                    "  $c=[string]$r.Comment;" +
+                    "  if($c.StartsWith($p)){" +
+                    "    $s=($r.NameServers -join ';');" +
+                    "    if($s -like '*127.0.0.1*'){ try { Remove-DnsClientNrptRule -Name $r.Name -Force -ErrorAction Stop } catch {} }" +
+                    "  }" +
+                    "}";
+                System.Diagnostics.ProcessStartInfo info = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + script.Replace("\"", "\\\"") + "\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (System.Diagnostics.Process process = System.Diagnostics.Process.Start(info))
+                {
+                    if (process != null) process.WaitForExit(4000);
+                }
+            }
+            catch { /* A crash path must not throw a second failure. */ }
         }
     }
 

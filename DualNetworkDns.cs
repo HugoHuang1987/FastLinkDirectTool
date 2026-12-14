@@ -359,9 +359,14 @@ namespace FastLinkDirectTool.Modes
             NetworkSnapshot network = new NetworkSnapshot
             {
                 SystemProxyActive = snapshot.SystemProxyActive, TunnelActive = snapshot.TunnelActive,
+                // Must be carried through: the planner treats a missing value as
+                // "tunnel may own the default exit" and refuses. Dropping it here
+                // made DNS startup fail even when the live capture had proved the
+                // tunnel only installs precise host routes.
+                TunnelOwnsDefaultRoute = snapshot.TunnelOwnsDefaultRoute,
                 CleanupPending = snapshot.CleanupPending, OtherDnsPolicyPresent = snapshot.OtherDnsPolicyPresent,
                 CorporateAdmissionVerified = snapshot.CorporateAdmissionVerified, DualConnectionAllowed = snapshot.DualConnectionAllowed,
-                InternetReachabilityVerified = snapshot.InternetReachabilityVerified, ExternalDefaultPreferred = snapshot.ExternalDefaultPreferred,
+                InternetReachabilityVerified = snapshot.InternetReachabilityVerified, DefaultExitVerified = snapshot.DefaultExitVerified, ExternalDefaultPreferred = snapshot.ExternalDefaultPreferred,
                 Ipv6SafetyVerified = snapshot.Ipv6SafetyVerified, StableSeconds = snapshot.StableSeconds,
                 Adapters = (snapshot.Adapters ?? new List<AdapterSnapshot>()).Select(delegate(AdapterSnapshot a)
                 {

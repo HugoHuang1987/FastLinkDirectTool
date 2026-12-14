@@ -46,7 +46,8 @@ namespace FastLinkDirectTool.Modes
             if (matches.Length != 1 || !matches[0].IsPhysical || !matches[0].IsUp ||
                 (matches[0].Kind != LinkKind.Ethernet && matches[0].Kind != LinkKind.Wifi))
                 return Fail(result, "所选外网接口未连接或身份不明确，未执行联网检查。");
-            if (snapshot.SystemProxyActive || snapshot.TunnelActive || snapshot.CleanupPending)
+            if (snapshot.SystemProxyActive || snapshot.CleanupPending ||
+                (snapshot.TunnelActive && snapshot.TunnelOwnsDefaultRoute != false))
                 return Fail(result, "存在代理、隧道或待清理状态，不能确认物理外网。");
             IPAddress address;
             if (!TryPhysicalIpv4(matches[0].Address, out address))

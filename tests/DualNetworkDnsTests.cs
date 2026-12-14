@@ -338,12 +338,14 @@ namespace FastLinkDirectTool.Tests
                 Harness h = new Harness(); h.Handle(Query()); Call c = h.Transport.Calls.Single();
                 Require(c.Source == "192.0.2.20" && c.Server == "192.0.2.53" && !c.Tcp && c.Timeout <= 1500, "Unbound or wrong DNS.");
             });
-            test("unmatched name uses external source and DNS", delegate
+            test("unmatched name uses corporate source and DNS", delegate
             {
                 Harness h = new Harness(); string name = "public.example.test";
                 h.Transport.Handler = delegate(byte[] q, Call c) { return Answer(q, new[] { A(name, "93.184.216.34") }); };
-                Require(Rcode(h.Handle(Query(name))) == 0 && h.Target == RuleTarget.Internet, "Unmatched target wrong.");
-                Require(h.Transport.Calls.Single().Source == "198.51.100.20" && h.Transport.Calls.Single().Server == "203.0.113.53", "Company DNS used for outside name.");
+                Require(Rcode(h.Handle(Query(name))) == 0 && h.Target == RuleTarget.Corporate, "Unmatched target wrong.");
+                // Wi-Fi is the default exit, so an unlisted name must be resolved
+                // through the corporate adapter's own resolver, not the wired one.
+                Require(h.Transport.Calls.Single().Source == "192.0.2.20" && h.Transport.Calls.Single().Server == "192.0.2.53", "External DNS used for an unlisted name.");
             });
             test("corporate failures never use external DNS", delegate
             {
@@ -450,6 +452,12 @@ namespace FastLinkDirectTool.Tests
             test("external answer cannot capture company DNS", delegate
             {
                 Harness h = new Harness(); string host = "public.example.test";
+                // The name must be explicitly Internet-classified for this check to
+                // apply: unlisted names now default to the corporate link, and a
+                // corporate name may legitimately resolve to the corporate resolver.
+                // The session snapshots the rules, so it has to be rebuilt.
+                h.Request.Rules.Add(new ModeRule { Pattern = host, Target = RuleTarget.Internet });
+                h.Rebuild();
                 h.Transport.Handler = delegate(byte[] q, Call c) { return Answer(q, new[] { A(host, "192.0.2.53") }); }; Rejected(h, Query(host));
             });
             test("late malformed RR prevents partial route installation", delegate
@@ -483,10 +491,19 @@ namespace FastLinkDirectTool.Tests
             test("SRV rejects foreign discovery and targets and strips unrelated records", delegate
             {
                 string locator = "_ldap._tcp.corp.example.test";
-                Harness h = new Harness(); Rejected(h, Query("_ldap._tcp.external.example", 33), 5);
+                Harness h = new Harness();
+                // Explicitly Internet-classified: unlisted names now default to the
+                // corporate link, so an unclassified name would legitimately be
+                // looked up on the corporate resolver instead of refused.
+                h.Request.Rules.Add(new ModeRule { Pattern = ".external.example", Target = RuleTarget.Internet });
+                h.Rebuild();
+                Rejected(h, Query("_ldap._tcp.external.example", 33), 5);
                 Require(h.Transport.Calls.Count == 0, "Foreign SRV query leaked.");
-                foreach (string target in new[] { "other.invalid", "127.0.0.1" })
+                foreach (string target in new[] { "svc.external.example", "127.0.0.1" })
                 {
+                    // A corporate SRV record may not point at an Internet-classified
+                    // name. An unlisted name now defaults to corporate, so the
+                    // foreign target has to be one the rules classify explicitly.
                     h.Transport.Handler = delegate(byte[] q, Call c) { return Answer(q, new[] { Service(locator, target) }); };
                     Rejected(h, Query(locator, 33));
                 }

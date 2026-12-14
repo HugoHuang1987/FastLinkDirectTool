@@ -28,7 +28,10 @@ namespace FastLinkDirectTool.Modes
             internal readonly object Sync = new object();
             internal readonly Queue<string> Lines = new Queue<string>();
             internal readonly AutoResetEvent Signal = new AutoResetEvent(false);
-            internal bool ProtocolError, Closed;
+            internal bool ProtocolError, Closed, ErrorClosed;
+            // A timed-out send may outlive Execute. Keep its exact task with
+            // this owned process; it must never overlap explicit replacement.
+            internal Task SendTask;
         }
 
         private sealed class Response
@@ -66,6 +69,7 @@ namespace FastLinkDirectTool.Modes
                     State state = current;
                     Task send = Task.Factory.StartNew(delegate
                     { state.Process.StandardInput.WriteLine(input); state.Process.StandardInput.Flush(); });
+                    state.SendTask = send;
                     send.ContinueWith(delegate(Task t) { AggregateException observed = t.Exception; },
                         TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
                     if (!send.Wait(Remaining(timer, timeoutMilliseconds))) throw new TimeoutException();
@@ -149,8 +153,12 @@ namespace FastLinkDirectTool.Modes
             };
             process.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
             {
-                if (e.Data == null) return;
-                lock (state.Sync) { state.ProtocolError = true; state.Signal.Set(); }
+                lock (state.Sync)
+                {
+                    if (e.Data == null) state.ErrorClosed = true;
+                    else state.ProtocolError = true;
+                    state.Signal.Set();
+                }
             };
             bool started = false;
             try
@@ -194,6 +202,51 @@ namespace FastLinkDirectTool.Modes
             try { return process.WaitForExit(1500) && process.HasExited; } catch { return false; }
         }
 
+        // This is not an Execute retry and never sends, starts or kills a
+        // process. The caller must be handling an explicit recovery request
+        // for a paused session, then repeat all topology/ownership gates.
+        // A late exit alone must NOT silently revive the poisoned transport.
+        internal bool TryRecoverExitedWorker(bool explicitRequest, out string code)
+        {
+            code = "worker_recovery_not_explicit";
+            if (!explicitRequest) return false;
+            if (!Monitor.TryEnter(gate)) { code = "worker_busy"; return false; }
+            try
+            {
+                if (disposed) { code = "worker_disposed"; return false; }
+                if (!poisoned) { code = "worker_ready"; return true; }
+                State old = current;
+                if (old == null || old.Process == null) { code = "worker_identity_missing"; return false; }
+                // Use only the retained Process handle, never a PID/name lookup.
+                try
+                {
+                    if (!old.Process.HasExited) { code = "worker_cleanup_pending"; return false; }
+                }
+                catch { code = "worker_exit_unverified"; return false; }
+                Task send = old.SendTask;
+                if (send != null && !send.IsCompleted) { code = "worker_send_drain_pending"; return false; }
+                if (send != null && send.IsFaulted) { AggregateException observed = send.Exception; }
+                lock (old.Sync)
+                {
+                    // EOF on both readers proves no old response/error callback
+                    // is still expected. Missing evidence remains fail closed.
+                    if (!old.Closed || !old.ErrorClosed) { code = "worker_stream_drain_pending"; return false; }
+                    old.Lines.Clear();
+                }
+                try
+                {
+                    old.Process.StandardInput.Close();
+                    old.Process.Dispose();
+                }
+                catch { code = "worker_release_unverified"; return false; }
+                current = null;
+                poisoned = false;
+                code = "worker_recovered_exited";
+                return true;
+            }
+            finally { Monitor.Exit(gate); }
+        }
+
         // Exercises the normal parent-pipe EOF path without killing the worker.
         internal bool CompleteInputAndWait(int timeoutMilliseconds)
         {
@@ -234,7 +287,23 @@ while($true){
    [void]$buffer.AppendLine($text)
   };
   $output=$buffer.ToString();$ok=$true
- }catch{$output='';$ok=$false;$fault=$_.Exception.GetType().Name};
+ }catch{
+  $output='';$ok=$false;$fault=$_.Exception.GetType().Name;
+  # Never serialize exception text, paths, accounts or arbitrary error IDs.
+  # Only exact string guards emitted by our own scripts may refine the type.
+  # The second exact comparison rejects decorated/wrapped provider messages.
+  if($fault -ceq 'RuntimeException' -and @(
+    'request_limit','request_identity','script_limit','output_limit',
+    'interface_identity_changed','physical_identity_unverified',
+    'interface_disconnected','interface_address_changed',
+    'interface_gateway_changed','interface_dns_changed',
+    'ambiguous_ip_interface','metric_concurrent_change',
+    'ambiguous_exact_route','conflicting_destination_route',
+    'existing_route_not_owned','route_concurrent_change',
+    'ambiguous_nrpt_namespace','existing_nrpt_not_claimed','nrpt_ownership_conflict',
+    'ipv4_route_interface_unknown','ipv6_route_interface_unknown','ipv6_route_metric_unknown'
+  ) -ccontains ([string]$_.FullyQualifiedErrorId) -and $_.Exception.Message -ceq ([string]$_.FullyQualifiedErrorId)){$fault=[string]$_.FullyQualifiedErrorId}
+ };
  $encoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($output));
  $response=@{Id=$id;Success=$ok;Output=$encoded;ErrorCode=$fault}|ConvertTo-Json -Compress -Depth 3;
  [Console]::WriteLine('DUAL_WORKER_RESPONSE:'+ [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($response)))

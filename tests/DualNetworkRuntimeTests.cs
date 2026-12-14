@@ -32,7 +32,13 @@ namespace FastLinkDirectTool.Tests
             private DualJournalDocument Clone(DualJournalDocument value)
             { return value == null ? null : serializer.Deserialize<DualJournalDocument>(serializer.Serialize(value)); }
             public DualJournalDocument Load() { Loads++; if (FailLoad) throw new Exception("fixture load"); return Clone(Stored); }
-            public void Save(DualJournalDocument value) { Saves++; if (BeforeSave != null) BeforeSave(value); if (Saves == FailSaveAt) throw new Exception("fixture save"); Stored = Clone(value); }
+            public void Save(DualJournalDocument value)
+            {
+                Saves++; if (BeforeSave != null) BeforeSave(value); if (Saves == FailSaveAt) throw new Exception("fixture save");
+                if (Stored != null && (Stored.Scope != value.Scope || Stored.Owner != value.Owner || Stored.Generation > value.Generation))
+                    throw new InvalidDataException("fixture rejects replacement of another journal owner or newer generation");
+                Stored = Clone(value);
+            }
             public void Delete() { Deletes++; if (FailDelete) throw new Exception("fixture delete"); Stored = null; }
             public string ArchiveVerified(DualJournalDocument expected, DualReconciliationReport evidence)
             {
@@ -43,7 +49,17 @@ namespace FastLinkDirectTool.Tests
             }
         }
 
-        private sealed class FakePlatform : IDualNetworkPlatform
+        private sealed class FileBackedJournal : IDualJournal
+        {
+            private readonly FakeJournal mirror;
+            private readonly DualFileJournal file;
+            internal FileBackedJournal(FakeJournal mirror, string path) { this.mirror = mirror; file = new DualFileJournal(path); }
+            public DualJournalDocument Load() { return file.Load(); }
+            public void Save(DualJournalDocument value) { file.Save(value); mirror.Save(value); }
+            public void Delete() { file.Delete(); mirror.Delete(); }
+        }
+
+        private sealed class FakePlatform : IDualNetworkPlatform, IDualCleanupReadPlatform
         {
             internal readonly Dictionary<string, string> Values = new Dictionary<string, string>();
             internal readonly List<string> Calls = new List<string>();
@@ -56,12 +72,33 @@ namespace FastLinkDirectTool.Tests
             internal DualResourceKind? FailWriteKind, CorruptWriteKind, FailRemoveKind;
             internal Action BeforeWrite;
             internal Action BeforeRead;
+            internal Action<DualResource> BeforeResourceRead;
+            internal Action BeforeRemove;
+            internal bool LeaveRemovedResource;
+            internal string ConflictingDestination;
+            internal bool FailCleanupRead;
+            internal int CleanupReads;
             internal Func<NetworkSnapshot> CaptureOverride;
             public bool IsAdministrator { get { return Administrator; } }
             public string ScopeIdentity { get { return Identity; } }
             public NetworkSnapshot Capture() { Interlocked.Increment(ref Captures); return CaptureOverride == null ? Snapshot : CaptureOverride(); }
             public string Read(DualResource r)
-            { Reads++; if (BeforeRead != null) BeforeRead(); if (FailRead) throw new Exception("fixture read"); string value; return Values.TryGetValue(Key(r), out value) ? value : null; }
+            { return ReadCore(r, false); }
+            public string ReadForCleanup(DualResource r)
+            {
+                Assert(r.Kind == DualResourceKind.Route4, "Cleanup-only read escaped route scope.");
+                CleanupReads++;
+                if (FailCleanupRead) throw new Exception("fixture cleanup read identity unknown");
+                return ReadCore(r, true);
+            }
+            private string ReadCore(DualResource r, bool cleanup)
+            {
+                Reads++; if (BeforeRead != null) BeforeRead(); if (FailRead) throw new Exception("fixture read");
+                if (BeforeResourceRead != null) BeforeResourceRead(r);
+                if (!cleanup && r.Kind == DualResourceKind.Route4 && r.Destination == ConflictingDestination)
+                    throw new InvalidOperationException("fixture conflicting destination route");
+                string value; return Values.TryGetValue(Key(r), out value) ? value : null;
+            }
             public void Write(DualResource r, string value)
             {
                 Assert(Journal.Stored != null && Journal.Stored.Entries.Any(delegate(DualJournalEntry e)
@@ -78,7 +115,9 @@ namespace FastLinkDirectTool.Tests
             {
                 Assert(Journal.Stored != null, "Network deletion without journal.");
                 Calls.Add("remove:" + r.Kind); Removes++;
+                if (BeforeRemove != null) BeforeRemove();
                 if (FailRemoveKind == r.Kind) { FailRemoveKind = null; throw new Exception("fixture remove"); }
+                if (LeaveRemovedResource) return;
                 Values.Remove(Key(r));
             }
         }
@@ -92,6 +131,7 @@ namespace FastLinkDirectTool.Tests
             internal Func<long, RuleTarget, string[], bool> Callback;
             internal Action BeforeResume;
             internal Action AfterStartPaused;
+            internal Action AfterPause;
             private readonly DualDnsAdmission admission = new DualDnsAdmission();
             public bool IsRunning { get { return Running; } }
             public long StartPaused(ModeRequest request, NetworkSnapshot snapshot, long generation, Func<long, RuleTarget, string[], bool> callback)
@@ -112,7 +152,7 @@ namespace FastLinkDirectTool.Tests
                 if (!Running || !admission.IsCurrent(captured)) return false;
                 return captured.Session.RouteCallback(captured.Session.Generation, RuleTarget.Corporate, new[] { address }) && admission.IsCurrent(captured);
             }
-            public void Pause() { admission.Pause(); Pauses++; Calls.Add("dns:pause"); if (FailPause) throw new TimeoutException("fixture DNS send drain timeout"); }
+            public void Pause() { admission.Pause(); Pauses++; Calls.Add("dns:pause"); if (AfterPause != null) AfterPause(); if (FailPause) throw new TimeoutException("fixture DNS send drain timeout"); }
             public void Stop() { admission.Pause(); Stops++; Calls.Add("dns:stop"); if (FailStop) throw new Exception("fixture DNS stop"); Running = false; }
         }
 
@@ -156,12 +196,31 @@ namespace FastLinkDirectTool.Tests
                 Assert(!Runtime.IsActive && Runtime.IsArmed && Runtime.HasPending && !Dns.Running, "Protected state flags incorrect.");
                 Assert(Runtime.State == "InternetProtected" && Journal.Stored != null && Journal.Stored.Phase == "InternetProtected", "Protection journal missing.");
                 Assert(Journal.Stored.Entries.Where(e => !e.Restored).All(e => e.Resource.Kind == DualResourceKind.Metric4), "Business resources not cleaned.");
-                Assert(Platform.Values[Key(new DualResource { Kind = DualResourceKind.Metric4, InterfaceId = Internet })] == "automatic=0;metric=5", "Internet priority lost.");
-                Assert(Platform.Values[Key(new DualResource { Kind = DualResourceKind.Metric4, InterfaceId = Corp })] == "automatic=0;metric=55", "Company priority restored prematurely.");
+                Assert(Platform.Values[Key(new DualResource { Kind = DualResourceKind.Metric4, InterfaceId = Internet })] == "automatic=0;metric=55", "Internet priority lost.");
+                Assert(Platform.Values[Key(new DualResource { Kind = DualResourceKind.Metric4, InterfaceId = Corp })] == "automatic=0;metric=5", "Company priority restored prematurely.");
             }
         }
 
         private static void Test(string name, Action action) { action(); passed++; Console.WriteLine("PASS " + name); }
+        private static Fixture ModeThreeCleanupFixture()
+        {
+            Fixture f = new Fixture();
+            f.Request.Mode = WorkMode.WifiCorporateWiredInternet;
+            f.Platform.Snapshot.Adapters[0].Kind = LinkKind.Wifi;
+            f.Platform.Snapshot.Adapters[1].Kind = LinkKind.Ethernet;
+            f.Start(); f.Platform.Calls.Clear();
+            return f;
+        }
+
+        private static void AssertPendingDependencies(Fixture f, int writes, int stops)
+        {
+            Assert(f.Runtime.HasPending && !f.Runtime.IsActive && f.Runtime.State == "CleanupPending" &&
+                f.Journal.Stored != null && f.Journal.Stored.Phase == "RecoveryRequired", "Failure did not retain recovery ownership.");
+            Assert(f.Dns.Running && f.Dns.Stops == stops && f.Platform.Writes == writes &&
+                !f.Platform.Calls.Contains("remove:Route4"), "Unverified NRPT lost DNS/routes or changed metrics.");
+            Assert(!f.Dns.ResolveRoute("192.0.2.90"), "Pending listener still admitted route writes.");
+        }
+
         private static Fixture PreparedReadFixture()
         {
             Fixture f = new Fixture(); f.Request.CorporateCidrs.Add("10.0.0.0/8");
@@ -223,10 +282,199 @@ namespace FastLinkDirectTool.Tests
             return f;
         }
 
+        private static Fixture PausedRecoveryFixture(bool resetMetrics)
+        {
+            Fixture f = new Fixture(); f.Start();
+            foreach (string key in f.Platform.Values.Keys.Where(k => k.StartsWith("Route4|", StringComparison.Ordinal)).ToList())
+                f.Platform.Values.Remove(key);
+            if (resetMetrics)
+                foreach (DualJournalEntry entry in f.Journal.Stored.Entries.Where(e => e.Resource.Kind == DualResourceKind.Metric4))
+                    f.Platform.Values[Key(entry.Resource)] = "automatic=1;metric=77";
+            f.Platform.Snapshot.StableSeconds = 0;
+            f.Platform.Snapshot.ExternalDefaultPreferred = false;
+            // Preserve dependencies via a real cleanup fault, not the old
+            // egress precheck bug that left NRPT pointing at paused DNS.
+            f.Platform.FailRemoveKind = DualResourceKind.Nrpt;
+            Assert(!f.Runtime.ValidateCurrent().Success && f.Runtime.HasPending && !f.Runtime.IsActive && f.Dns.Running,
+                "fixture did not preserve pending listener and NRPT");
+            f.Platform.Snapshot.StableSeconds = 12;
+            f.Platform.Snapshot.ExternalDefaultPreferred = true;
+            f.Platform.Calls.Clear();
+            return f;
+        }
+
         public static int Main()
         {
             try
             {
+                Test("paused runtime persists RecoveryRequired instead of Running", delegate
+                {
+                    Fixture f = PausedRecoveryFixture(true);
+                    Assert(f.Journal.Stored.Phase == "RecoveryRequired" && f.Journal.Stored.Generation == f.Runtime.Generation,
+                        "disk still claimed a running generation");
+                    Assert(f.Runtime.CanExplicitRecovery && !f.Dns.ResolveRoute("192.0.2.90"), "pause retained admitted DNS");
+                    int captures = f.Platform.Captures, saves = f.Journal.Saves;
+                    Assert(!f.Runtime.ValidateCurrent().Success && f.Platform.Captures == captures && f.Journal.Saves == saves,
+                        "paused polling performed recovery");
+                });
+                Test("pause save failure preserves original diagnostic and closes recovery gate", delegate
+                {
+                    Fixture f = new Fixture(); f.Start();
+                    f.Platform.Snapshot.ExternalDefaultPreferred = false; f.Platform.Snapshot.StableSeconds = 0;
+                    f.Journal.BeforeSave = delegate { throw new IOException("fixture persistent journal failure"); };
+                    DualOperationResult result = f.Runtime.ValidateCurrent();
+                    Assert(!result.Success && result.Pending && result.Message.Contains("写盘失败") && !f.Runtime.CanExplicitRecovery,
+                        "failed persistence was hidden or enabled recovery");
+                    Assert(f.Runtime.LastFailure != null && f.Runtime.LastFailure.Stage != "persistence" && !f.Runtime.IsActive,
+                        "secondary persistence error masked original failure");
+                    Assert(f.Journal.Stored.Phase == "Running" && !f.Dns.ResolveRoute("192.0.2.90"), "fixture save failure not exercised");
+                });
+                Test("explicit recovery removes dependencies before DNS and rebaselines externally reset metrics", delegate
+                {
+                    Fixture f = PausedRecoveryFixture(true); string oldOwner = f.Journal.Stored.Owner; long oldGeneration = f.Journal.Stored.Generation;
+                    int archives = f.Journal.Archives;
+                    Assert(f.Runtime.ResumeAfterChange(f.Request, true).Success, "explicit recovery failed");
+                    Assert(f.Runtime.IsActive && !f.Runtime.HasPending && f.Journal.Stored.Phase == "Running" && f.Journal.Stored.Owner == oldOwner && f.Journal.Stored.Generation > oldGeneration,
+                        "new admitted transaction missing");
+                    Assert(f.Journal.Stored.Entries.Where(e => e.Resource.Kind == DualResourceKind.Metric4).All(e => e.Before == "automatic=1;metric=77"),
+                        "restart invented original metric baseline");
+                    int stop = f.Platform.Calls.IndexOf("dns:stop"), lastRemove = f.Platform.Calls.LastIndexOf("remove:Nrpt");
+                    Assert(stop > lastRemove && lastRemove >= 0 && f.Journal.Archives == archives && f.Journal.Deletes == 0,
+                        "unsafe dependency order or archival of live owner");
+                    Assert(f.Runtime.Stop(true).Success, "cleanup failed"); f.AssertClean();
+                    Assert(f.Platform.Values.Values.All(v => v == "automatic=1;metric=77"), "new baseline not restored");
+                });
+                Test("explicit recovery retains still-owned metric undo baseline and double click is inert", delegate
+                {
+                    Fixture f = PausedRecoveryFixture(false);
+                    Func<long, RuleTarget, string[], bool> oldCallback = f.Dns.Callback; long oldGeneration = f.Dns.Generation;
+                    Assert(f.Runtime.ResumeAfterChange(f.Request, true).Success, "recovery failed");
+                    Assert(f.Journal.Stored.Entries.Where(e => e.Resource.Kind == DualResourceKind.Metric4).All(e => e.Before.StartsWith("automatic=1;")),
+                        "owned manual priority became false baseline");
+                    int writes = f.Platform.Writes, removes = f.Platform.Removes, starts = f.Dns.Starts, saves = f.Journal.Saves;
+                    Assert(!oldCallback(oldGeneration, RuleTarget.Corporate, new[] { "192.0.2.91" }) && f.Platform.Writes == writes,
+                        "same-owner restart accepted the previous generation's callback");
+                    Assert(f.Runtime.ResumeAfterChange(f.Request, true).Success && f.Platform.Writes == writes && f.Platform.Removes == removes &&
+                        f.Dns.Starts == starts && f.Journal.Saves == saves, "duplicate click repeated transaction");
+                    Assert(f.Runtime.Stop(true).Success, "cleanup failed"); f.AssertClean();
+                    Assert(f.Platform.Values[Key(new DualResource { Kind = DualResourceKind.Metric4, InterfaceId = Corp })] == "automatic=1;metric=25",
+                        "original corporate metric baseline lost");
+                });
+                Test("explicit recovery gates are read-only for unsafe or unknown network ownership", delegate
+                {
+                    foreach (string conflict in new[] { "manual", "vpn", "dns", "proxy", "external", "stable", "proof", "roles", "metric", "route", "nrpt", "journal" })
+                    {
+                        Fixture f = PausedRecoveryFixture(true);
+                        switch (conflict)
+                        {
+                            case "vpn": f.Platform.Snapshot.TunnelActive = true; break;
+                            case "dns": f.Platform.Snapshot.OtherDnsPolicyPresent = true; break;
+                            case "proxy": f.Platform.Snapshot.SystemProxyActive = true; break;
+                            case "external": f.Platform.Snapshot.ExternalDefaultPreferred = false; break;
+                            case "stable": f.Platform.Snapshot.StableSeconds = 0; break;
+                            case "proof": f.Platform.Snapshot.InternetReachabilityVerified = false; break;
+                            case "roles": f.Platform.Snapshot.Adapters[0].IsPhysical = false; break;
+                            case "metric": f.Platform.Values[Key(f.Journal.Stored.Entries.First(e => e.Resource.Kind == DualResourceKind.Metric4).Resource)] = "automatic=0;metric=99"; break;
+                            case "route": f.Platform.Values[Key(f.Journal.Stored.Entries.First(e => e.Resource.Kind == DualResourceKind.Route4).Resource)] = "metric=99"; break;
+                            case "nrpt": f.Platform.Values[Key(f.Journal.Stored.Entries.First(e => e.Resource.Kind == DualResourceKind.Nrpt).Resource)] = "server=192.0.2.54;owner=other"; break;
+                            case "journal": f.Journal.Stored.Generation++; break;
+                        }
+                        string fingerprint = DualJournalFingerprint.Compute(f.Journal.Stored);
+                        int writes = f.Platform.Writes, removes = f.Platform.Removes, stops = f.Dns.Stops, pauses = f.Dns.Pauses;
+                        Assert(!f.Runtime.ResumeAfterChange(f.Request, conflict != "manual").Success, "unsafe recovery passed: " + conflict);
+                        Assert(f.Platform.Writes == writes && f.Platform.Removes == removes && f.Dns.Stops == stops && f.Dns.Pauses == pauses &&
+                            DualJournalFingerprint.Compute(f.Journal.Stored) == fingerprint, "gate had effects: " + conflict);
+                    }
+                });
+                Test("residual NRPT prevents DNS stop on explicit recovery and retry is safe", delegate
+                {
+                    Fixture f = PausedRecoveryFixture(true); f.Platform.LeaveRemovedResource = true;
+                    int stops = f.Dns.Stops;
+                    Assert(!f.Runtime.ResumeAfterChange(f.Request, true).Success && f.Dns.Running && f.Dns.Stops == stops &&
+                        f.Runtime.HasPending && f.Journal.Stored.Phase == "RecoveryRequired", "residual NRPT lost listener or journal");
+                    f.Platform.LeaveRemovedResource = false;
+                    Assert(f.Runtime.ResumeAfterChange(f.Request, true).Success, "explicit retry failed");
+                });
+                Test("explicit recovery pause drain failure keeps all dependencies", delegate
+                {
+                    Fixture f = PausedRecoveryFixture(true); f.Dns.FailPause = true;
+                    int removes = f.Platform.Removes, stops = f.Dns.Stops;
+                    Assert(!f.Runtime.ResumeAfterChange(f.Request, true).Success && f.Platform.Removes == removes && f.Dns.Stops == stops &&
+                        f.Dns.Running && f.Runtime.HasPending && f.Journal.Stored.Phase == "RecoveryRequired", "drain failure lost dependencies");
+                });
+                Test("NRPT reappearing during explicit cleanup keeps listener paused", delegate
+                {
+                    Fixture f = PausedRecoveryFixture(true);
+                    DualJournalEntry firstRemoved = f.Journal.Stored.Entries.Last(e => e.Resource.Kind == DualResourceKind.Nrpt);
+                    int seen = 0, stops = f.Dns.Stops;
+                    f.Platform.BeforeRemove = delegate { if (++seen == 2) f.Platform.Values[Key(firstRemoved.Resource)] = firstRemoved.After; };
+                    Assert(!f.Runtime.ResumeAfterChange(f.Request, true).Success && f.Dns.Stops == stops && f.Dns.Running && f.Runtime.HasPending,
+                        "final NRPT readback skipped reappearing dependency");
+                });
+                Test("journal competition during explicit cleanup is never overwritten", delegate
+                {
+                    Fixture f = PausedRecoveryFixture(true); string foreignOwner = "FastLinkDirectTool.DualNetwork:33333333-3333-3333-3333-333333333333";
+                    f.Platform.BeforeRemove = delegate { f.Journal.Stored.Owner = foreignOwner; };
+                    int stops = f.Dns.Stops;
+                    Assert(!f.Runtime.ResumeAfterChange(f.Request, true).Success && f.Journal.Stored.Owner == foreignOwner &&
+                        f.Dns.Stops == stops && !f.Runtime.CanExplicitRecovery, "competing journal was overwritten or listener stopped");
+                });
+                Test("explicit recovery does not adopt unconfirmed same-value route", delegate
+                {
+                    Fixture f = new Fixture(); f.Platform.ConcurrentSameValueKind = DualResourceKind.Route4;
+                    Assert(!f.Runtime.Start(f.Request, true).Success && f.Runtime.HasPending, "uncertain fixture missing");
+                    int removes = f.Platform.Removes, writes = f.Platform.Writes;
+                    Assert(!f.Runtime.ResumeAfterChange(f.Request, true).Success && f.Platform.Removes == removes && f.Platform.Writes == writes,
+                        "unconfirmed competing route was adopted");
+                });
+                Test("new runtime cannot explicitly take over live owner's pending record", delegate
+                {
+                    Fixture f = PausedRecoveryFixture(true);
+                    DualNetworkRuntime other = new DualNetworkRuntime(f.Platform, f.Journal, new FakeDns { Calls = f.Platform.Calls });
+                    Assert(other.HasPending && !other.CanExplicitRecovery, "fresh instance claimed owner");
+                    int removes = f.Platform.Removes;
+                    Assert(!other.ResumeAfterChange(f.Request, true).Success && f.Platform.Removes == removes && f.Dns.Running, "owner was abandoned");
+                });
+                Test("explicit recovery failed transaction replacement retains prior metric baseline", delegate
+                {
+                    Fixture f = PausedRecoveryFixture(false); string oldOwner = f.Journal.Stored.Owner;
+                    f.Journal.BeforeSave = delegate(DualJournalDocument value)
+                    { if (value.Phase == "Preparing") throw new IOException("fixture replacement blocked"); };
+                    Assert(!f.Runtime.ResumeAfterChange(f.Request, true).Success && f.Runtime.HasPending && !f.Dns.Running && f.Journal.Stored.Owner == oldOwner,
+                        "failed replacement discarded old journal");
+                    Assert(f.Journal.Stored.Entries.Where(e => e.Resource.Kind == DualResourceKind.Metric4).All(e => e.Before.StartsWith("automatic=1;")),
+                        "old metric baseline lost");
+                    f.Journal.BeforeSave = null;
+                    Assert(f.Runtime.ResumeAfterChange(f.Request, true).Success, "retry after replacement failure failed");
+                });
+                Test("ordinary pause does not overwrite same-owner external journal edits", delegate
+                {
+                    Fixture f = new Fixture(); f.Start();
+                    f.Journal.Stored.Phase = "external-edit";
+                    f.Platform.Snapshot.ExternalDefaultPreferred = false; f.Platform.Snapshot.StableSeconds = 0;
+                    Assert(!f.Runtime.ValidateCurrent().Success && f.Journal.Stored.Phase == "external-edit" && !f.Runtime.CanExplicitRecovery,
+                        "ordinary pending state overwrote competing same-owner journal");
+                });
+                Test("file journal supports explicit recovery with preserved owner and new generation", delegate
+                {
+                    WithJournalDirectory(delegate(string directory)
+                    {
+                        Fixture f = new Fixture(); FileBackedJournal durable = new FileBackedJournal(f.Journal, Path.Combine(directory, "dual-session.json"));
+                        f.Runtime = new DualNetworkRuntime(f.Platform, durable, f.Dns, delegate { return f.Now; });
+                        f.Start(); string owner = durable.Load().Owner; long generation = durable.Load().Generation;
+                        foreach (DualJournalEntry entry in f.Journal.Stored.Entries.Where(e => e.Resource.Kind == DualResourceKind.Metric4))
+                            f.Platform.Values[Key(entry.Resource)] = "automatic=1;metric=77";
+                        foreach (string key in f.Platform.Values.Keys.Where(k => k.StartsWith("Route4|", StringComparison.Ordinal)).ToList()) f.Platform.Values.Remove(key);
+                        f.Platform.Snapshot.StableSeconds = 0; f.Platform.Snapshot.ExternalDefaultPreferred = false;
+                        Assert(!f.Runtime.ValidateCurrent().Success && durable.Load().Phase == "RecoveryRequired", "file pause phase missing");
+                        f.Platform.Snapshot.StableSeconds = 12; f.Platform.Snapshot.ExternalDefaultPreferred = true;
+                        DualOperationResult resumed = f.Runtime.ResumeAfterChange(f.Request, true);
+                        Assert(resumed.Success, resumed.Message);
+                        Assert(durable.Load().Owner == owner && durable.Load().Generation > generation && durable.Load().Phase == "Running",
+                            "file journal new transaction was not durably committed");
+                        Assert(f.Runtime.Stop(true).Success && durable.Load() == null, "file journal cleanup failed"); f.AssertClean();
+                    });
+                });
                 Test("constructor is effect-free and pending gate is read-only", delegate
                 {
                     Fixture f = new Fixture(); Assert(f.Platform.Captures == 0 && f.Journal.Loads == 0 && f.Journal.Saves == 0, "Constructor performed IO.");
@@ -282,7 +530,7 @@ namespace FastLinkDirectTool.Tests
                         DualOperationResult result = f.Runtime.ValidateCurrent();
                         Assert(!result.Success && result.Pending && result.State == "PreparedInvalidated" && !f.Runtime.IsArmed, "Drift retained prepared success.");
                         Assert(f.Platform.Values[metric] == "automatic=1;metric=25", "External metric was overwritten.");
-                        if (changed == Corp) Assert(f.Platform.Values[Key(new DualResource { Kind = DualResourceKind.Metric4, InterfaceId = Internet })] == "automatic=0;metric=5", "Internet priority restored.");
+                        if (changed == Corp) Assert(f.Platform.Values[Key(new DualResource { Kind = DualResourceKind.Metric4, InterfaceId = Internet })] == "automatic=0;metric=55", "Internet priority restored.");
                         for (int i = 0; i < 3; i++) Assert(f.Runtime.ValidateCurrent().State == "PreparedInvalidated", "Pending cause disappeared.");
                         Assert(f.Runtime.Stop(false).State == "EgressConfirmationRequired", "Explicit default restore no longer requires approval.");
                         AssertPreparedPreserved(f, original);
@@ -299,7 +547,7 @@ namespace FastLinkDirectTool.Tests
                 Test("prepared unowned preexisting correct metric is still checked by GUID", delegate
                 {
                     Fixture f = new Fixture();
-                    f.Platform.Values[Key(new DualResource { Kind = DualResourceKind.Metric4, InterfaceId = Corp })] = "automatic=0;metric=55";
+                    f.Platform.Values[Key(new DualResource { Kind = DualResourceKind.Metric4, InterfaceId = Corp })] = "automatic=0;metric=5";
                     Assert(f.Runtime.Arm(f.Request, true).Success, "Preexisting metric arm failed.");
                     f.Platform.Writes = f.Platform.Removes = f.Journal.Saves = f.Journal.Deletes = 0;
                     string original = DualJournalFingerprint.Compute(f.Journal.Stored); f.Platform.Snapshot.Adapters.RemoveAt(0);
@@ -456,9 +704,10 @@ namespace FastLinkDirectTool.Tests
                 Test("send drain failure leaves NRPT DNS routes and priorities pending on Stop and Recover", delegate
                 {
                     Fixture f = new Fixture(); f.Start(); f.Dns.FailPause = true;
-                    string journal = DualJournalFingerprint.Compute(f.Journal.Stored); int writes = f.Platform.Writes, removes = f.Platform.Removes;
+                    string entries = new JavaScriptSerializer().Serialize(f.Journal.Stored.Entries); int writes = f.Platform.Writes, removes = f.Platform.Removes;
                     Assert(!f.Runtime.Stop(true).Success && f.Runtime.HasPending && f.Dns.Running && f.Dns.Stops == 0, "Stop ignored send drain failure.");
-                    Assert(f.Platform.Writes == writes && f.Platform.Removes == removes && DualJournalFingerprint.Compute(f.Journal.Stored) == journal, "Stop removed dependencies or changed journal after failed drain.");
+                    Assert(f.Platform.Writes == writes && f.Platform.Removes == removes && new JavaScriptSerializer().Serialize(f.Journal.Stored.Entries) == entries &&
+                        f.Journal.Stored.Phase == "RecoveryRequired", "Stop removed dependencies or failed to persist paused phase after failed drain.");
                     Assert(!f.Dns.ResolveRoute("192.0.2.90"), "Failed drain kept DNS admission open.");
                     Assert(!f.Runtime.Recover(f.Request, true, true).Success && f.Dns.Stops == 0 && f.Platform.Writes == writes && f.Platform.Removes == removes, "Recover ignored send drain failure.");
                     f.Dns.FailPause = false; Assert(f.Runtime.Stop(true).Success, "Later explicit cleanup failed."); f.AssertClean();
@@ -477,6 +726,145 @@ namespace FastLinkDirectTool.Tests
                     int pause = f.Platform.Calls.IndexOf("dns:pause"), nrpt = f.Platform.Calls.IndexOf("remove:Nrpt"), dns = f.Platform.Calls.IndexOf("dns:stop"), routes = f.Platform.Calls.IndexOf("remove:Route4"), metric = f.Platform.Calls.IndexOf("write:Metric4");
                     Assert(pause < nrpt && nrpt < dns && dns < routes && routes < metric, "Unsafe cleanup order.");
                 });
+                Test("tunnel failure releases owned NRPT before egress protection check without changing metrics", delegate
+                {
+                    Fixture f = ModeThreeCleanupFixture(); int writes = f.Platform.Writes;
+                    var metrics = f.Platform.Values.Where(p => p.Key.StartsWith("Metric4|", StringComparison.Ordinal)).ToArray();
+                    f.Platform.Snapshot.TunnelActive = true;
+                    Assert(!f.Runtime.ValidateCurrent().Success && f.Runtime.HasPending && !f.Runtime.IsActive &&
+                        f.Runtime.State == "CleanupPending" && f.Journal.Stored.Phase == "RecoveryRequired", "Tunnel was accepted or egress falsely protected.");
+                    Assert(!f.Dns.Running && f.Platform.Values.Count == 2 &&
+                        f.Journal.Stored.Entries.Where(e => e.Resource.Kind != DualResourceKind.Metric4).All(e => e.Restored), "Tunnel stranded owned DNS dependencies.");
+                    Assert(f.Platform.Writes == writes && metrics.All(p => f.Platform.Values[p.Key] == p.Value) &&
+                        f.Platform.Snapshot.TunnelActive, "Automatic failure changed priority or VPN.");
+                    Assert(f.Platform.Calls.IndexOf("dns:pause") < f.Platform.Calls.IndexOf("remove:Nrpt") &&
+                        f.Platform.Calls.LastIndexOf("remove:Nrpt") < f.Platform.Calls.IndexOf("dns:stop") &&
+                        f.Platform.Calls.IndexOf("dns:stop") < f.Platform.Calls.IndexOf("remove:Route4"), "Dependency order changed.");
+                    int captures = f.Platform.Captures, removes = f.Platform.Removes, saves = f.Journal.Saves;
+                    Assert(!f.Runtime.ValidateCurrent().Success && f.Platform.Captures == captures && f.Platform.Removes == removes &&
+                        f.Journal.Saves == saves, "Paused state retried cleanup automatically.");
+                });
+                Test("metric drift releases DNS dependencies but preserves external metric and original undo baseline", delegate
+                {
+                    Fixture f = ModeThreeCleanupFixture(); int writes = f.Platform.Writes;
+                    DualJournalEntry metric = f.Journal.Stored.Entries.First(e => e.Resource.Kind == DualResourceKind.Metric4);
+                    f.Platform.Values[Key(metric.Resource)] = "automatic=0;metric=88";
+                    f.Platform.Snapshot.ExternalDefaultPreferred = false;
+                    Assert(!f.Runtime.ValidateCurrent().Success && f.Runtime.HasPending && !f.Dns.Running, "Metric drift stranded DNS.");
+                    Assert(f.Platform.Writes == writes && f.Platform.Values[Key(metric.Resource)] == "automatic=0;metric=88" &&
+                        f.Journal.Stored.Entries.First(e => Key(e.Resource) == Key(metric.Resource)).Before == metric.Before &&
+                        f.Journal.Stored.Entries.Where(e => e.Resource.Kind != DualResourceKind.Metric4).All(e => e.Restored), "Drift was overwritten or baseline lost.");
+                    Assert(f.Runtime.State != "InternetProtected", "Unknown external priority was called protected.");
+                });
+                Test("foreign same-namespace NRPT keeps listener and routes during automatic cleanup", delegate
+                {
+                    Fixture f = ModeThreeCleanupFixture(); int writes = f.Platform.Writes, stops = f.Dns.Stops;
+                    DualJournalEntry nrpt = f.Journal.Stored.Entries.Last(e => e.Resource.Kind == DualResourceKind.Nrpt);
+                    f.Platform.Values[Key(nrpt.Resource)] = "server=192.0.2.54;owner=foreign";
+                    f.Platform.Snapshot.TunnelActive = true;
+                    Assert(!f.Runtime.ValidateCurrent().Success, "Conflicting NRPT was accepted.");
+                    AssertPendingDependencies(f, writes, stops);
+                    Assert(f.Platform.Values[Key(nrpt.Resource)] == "server=192.0.2.54;owner=foreign" && f.Platform.Removes == 0,
+                        "Foreign rule was removed or overwritten.");
+                });
+                Test("unrelated foreign NRPT does not block releasing owned DNS dependencies", delegate
+                {
+                    Fixture f = ModeThreeCleanupFixture(); int writes = f.Platform.Writes;
+                    string foreign = Key(new DualResource { Kind = DualResourceKind.Nrpt, Namespace = "foreign.example.test" });
+                    f.Platform.Values[foreign] = "server=192.0.2.54;owner=foreign";
+                    f.Platform.Snapshot.OtherDnsPolicyPresent = true;
+                    Assert(!f.Runtime.ValidateCurrent().Success && !f.Dns.Running && f.Runtime.HasPending &&
+                        f.Runtime.State != "InternetProtected", "Foreign policy stranded helper NRPT or falsely protected egress.");
+                    Assert(f.Platform.Values[foreign] == "server=192.0.2.54;owner=foreign" && f.Platform.Values.Count == 3 &&
+                        f.Platform.Writes == writes, "Unrelated policy or metrics changed.");
+                });
+                Test("NRPT read failure preserves listener routes and ownership during automatic cleanup", delegate
+                {
+                    Fixture f = ModeThreeCleanupFixture(); int writes = f.Platform.Writes, stops = f.Dns.Stops;
+                    f.Platform.BeforeResourceRead = delegate(DualResource r) { if (r.Kind == DualResourceKind.Nrpt) throw new IOException("fixture NRPT read"); };
+                    f.Platform.Snapshot.TunnelActive = true;
+                    Assert(!f.Runtime.ValidateCurrent().Success, "Failed NRPT read was accepted.");
+                    AssertPendingDependencies(f, writes, stops);
+                    Assert(f.Platform.Removes == 0, "Read failure mutated dependencies.");
+                });
+                Test("partial NRPT removal never stops DNS or deletes routes and explicit retry accepts prior removal", delegate
+                {
+                    Fixture f = ModeThreeCleanupFixture(); int writes = f.Platform.Writes, stops = f.Dns.Stops, removals = 0;
+                    f.Platform.BeforeRemove = delegate { if (++removals == 2) throw new IOException("fixture second NRPT removal"); };
+                    f.Platform.Snapshot.TunnelActive = true;
+                    Assert(!f.Runtime.ValidateCurrent().Success, "Partial removal was called successful.");
+                    AssertPendingDependencies(f, writes, stops);
+                    Assert(f.Journal.Stored.Entries.Count(e => e.Resource.Kind == DualResourceKind.Nrpt && e.Restored) == 1 &&
+                        f.Journal.Stored.Entries.Count(e => e.Resource.Kind == DualResourceKind.Nrpt && !e.Restored) == 1, "Partial progress not journaled.");
+                    f.Platform.BeforeRemove = null; f.Platform.Snapshot.TunnelActive = false;
+                    Assert(f.Runtime.Stop(true).Success, "Explicit retry rejected already-restored NRPT."); f.AssertClean();
+                });
+                Test("automatic cleanup rechecks restored NRPT before stopping listener", delegate
+                {
+                    Fixture f = ModeThreeCleanupFixture(); int writes = f.Platform.Writes, stops = f.Dns.Stops, removals = 0;
+                    DualJournalEntry firstRemoved = f.Journal.Stored.Entries.Last(e => e.Resource.Kind == DualResourceKind.Nrpt);
+                    f.Platform.BeforeRemove = delegate { if (++removals == 2) f.Platform.Values[Key(firstRemoved.Resource)] = firstRemoved.After; };
+                    f.Platform.Snapshot.TunnelActive = true;
+                    Assert(!f.Runtime.ValidateCurrent().Success, "Reappearing dependency was accepted.");
+                    AssertPendingDependencies(f, writes, stops);
+                    Assert(f.Platform.Values[Key(firstRemoved.Resource)] == firstRemoved.After, "Reappearing rule was overwritten.");
+                });
+                Test("automatic cleanup final NRPT read failure keeps listener and routes", delegate
+                {
+                    Fixture f = ModeThreeCleanupFixture(); int writes = f.Platform.Writes, stops = f.Dns.Stops;
+                    f.Platform.BeforeResourceRead = delegate(DualResource r)
+                    {
+                        if (r.Kind == DualResourceKind.Nrpt && f.Journal.Stored.Entries.Where(e => e.Resource.Kind == DualResourceKind.Nrpt).All(e => e.Restored))
+                            throw new IOException("fixture final NRPT verification");
+                    };
+                    f.Platform.Snapshot.TunnelActive = true;
+                    Assert(!f.Runtime.ValidateCurrent().Success, "Final read failure was ignored.");
+                    AssertPendingDependencies(f, writes, stops);
+                });
+                Test("automatic tunnel cleanup pause drain failure leaves every dependency intact", delegate
+                {
+                    Fixture f = ModeThreeCleanupFixture(); int writes = f.Platform.Writes, stops = f.Dns.Stops;
+                    var before = f.Platform.Values.ToArray();
+                    f.Dns.FailPause = true; f.Platform.Snapshot.TunnelActive = true;
+                    Assert(!f.Runtime.ValidateCurrent().Success, "Failed pause was accepted.");
+                    AssertPendingDependencies(f, writes, stops);
+                    Assert(f.Platform.Removes == 0 && before.All(p => f.Platform.Values[p.Key] == p.Value), "Pause failure changed dependencies.");
+                });
+                foreach (string raceStage in new[] { "pause", "nrpt-read", "nrpt-remove", "nrpt-final-read" })
+                {
+                    Test("automatic cleanup preserves same-owner journal edits after entry at " + raceStage, delegate
+                    {
+                        Fixture f = ModeThreeCleanupFixture(); int writes = f.Platform.Writes, stops = f.Dns.Stops;
+                        string changedFingerprint = null, changedOwner = null; long changedGeneration = 0;
+                        Action changeJournal = delegate
+                        {
+                            if (changedFingerprint != null) return;
+                            changedOwner = f.Journal.Stored.Owner; changedGeneration = f.Journal.Stored.Generation;
+                            f.Journal.Stored.Phase = "concurrent-" + raceStage;
+                            changedFingerprint = DualJournalFingerprint.Compute(f.Journal.Stored);
+                        };
+                        if (raceStage == "pause") f.Dns.AfterPause = changeJournal;
+                        else if (raceStage == "nrpt-read")
+                            f.Platform.BeforeResourceRead = delegate(DualResource r) { if (r.Kind == DualResourceKind.Nrpt) changeJournal(); };
+                        else if (raceStage == "nrpt-remove")
+                            f.Platform.BeforeRemove = delegate { if (f.Platform.Calls.Last() == "remove:Nrpt") changeJournal(); };
+                        else
+                            f.Platform.BeforeResourceRead = delegate(DualResource r)
+                            {
+                                if (r.Kind == DualResourceKind.Nrpt && f.Journal.Stored.Entries.Where(e => e.Resource.Kind == DualResourceKind.Nrpt).All(e => e.Restored))
+                                    changeJournal();
+                            };
+                        f.Platform.Snapshot.TunnelActive = true;
+                        Assert(!f.Runtime.ValidateCurrent().Success && changedFingerprint != null, "Concurrent journal hook was not exercised.");
+                        Assert(f.Journal.Stored.Owner == changedOwner && f.Journal.Stored.Generation == changedGeneration &&
+                            DualJournalFingerprint.Compute(f.Journal.Stored) == changedFingerprint, "Same-owner external journal was overwritten after entry.");
+                        Assert(f.Runtime.HasPending && !f.Runtime.IsActive && !f.Runtime.CanExplicitRecovery &&
+                            f.Dns.Running && f.Dns.Stops == stops && !f.Dns.ResolveRoute("192.0.2.90"), "Uncertain journal lost listener or allowed recovery/admission.");
+                        Assert(f.Platform.Writes == writes && !f.Platform.Calls.Contains("remove:Route4"), "Journal race touched metrics or routes.");
+                        int expectedRemoves = raceStage == "nrpt-remove" ? 1 : raceStage == "nrpt-final-read" ? 2 : 0;
+                        Assert(f.Platform.Removes == expectedRemoves, "Cleanup continued removing resources after a journal conflict.");
+                    });
+                }
                 Test("write-ahead save failure performs no network write", delegate
                 { Fixture f = new Fixture(); f.Journal.FailSaveAt = 2; Assert(!f.Runtime.Start(f.Request, true).Success && f.Platform.Writes == 0, "Wrote without journal."); f.AssertClean(); });
                 Test("failures before metrics clean up while later failures retain internet protection", delegate
@@ -503,7 +891,7 @@ namespace FastLinkDirectTool.Tests
                 {
                     Fixture f = new Fixture(); f.Platform.ConcurrentSameValueKind = DualResourceKind.Metric4;
                     Assert(!f.Runtime.Start(f.Request, true).Success && f.Runtime.HasPending, "Ambiguous metric accepted.");
-                    Assert(f.Platform.Values.Values.Contains("automatic=0;metric=5") && f.Platform.Writes == 1, "Concurrent metric was overwritten.");
+                    Assert(f.Platform.Values.Values.Contains("automatic=0;metric=55") && f.Platform.Writes == 1, "Concurrent metric was overwritten.");
                 });
                 Test("failed NRPT cleanup retains listener and later retry succeeds", delegate
                 {
@@ -887,6 +1275,66 @@ namespace FastLinkDirectTool.Tests
                 {
                     Fixture f = new Fixture(); f.Journal.FailLoad = true; Assert(f.Runtime.HasPending && !f.Runtime.Stop(true).Success && f.Platform.Writes == 0, "Unreadable journal ignored.");
                 });
+                Test("cleanup reads exact owned route without deleting a foreign same-destination route", delegate
+                {
+                    Fixture f = new Fixture(); f.Start();
+                    Assert(f.Platform.CleanupReads == 0, "Start used undo-only reads.");
+                    DualResource own = f.Journal.Stored.Entries.Last(e => e.Resource.Kind == DualResourceKind.Route4).Resource;
+                    DualResource foreign = new DualResource { Kind = DualResourceKind.Route4, InterfaceId = "33333333-3333-3333-3333-333333333333", Destination = own.Destination, NextHop = "203.0.113.1" };
+                    f.Platform.Values[Key(foreign)] = "metric=7";
+                    f.Platform.ConflictingDestination = own.Destination;
+                    bool strictRejected = false; try { f.Platform.Read(own); } catch (InvalidOperationException) { strictRejected = true; }
+                    Assert(strictRejected, "Ordinary route read accepted competitor.");
+                    Assert(f.Runtime.Stop(true).Success, "Foreign destination prevented exact owned cleanup.");
+                    Assert(f.Platform.CleanupReads > 0 && f.Platform.Values[Key(foreign)] == "metric=7", "Cleanup removed foreign route.");
+                    Assert(f.Platform.Values.Count == 3 && f.Journal.Stored == null && !f.Dns.Running, "Cleanup did not finish exactly owned dependencies.");
+                });
+                Test("cleanup preserves externally changed exact route despite a foreign destination", delegate
+                {
+                    Fixture f = new Fixture(); f.Start();
+                    DualJournalEntry own = f.Journal.Stored.Entries.Last(e => e.Resource.Kind == DualResourceKind.Route4);
+                    f.Platform.ConflictingDestination = own.Resource.Destination;
+                    f.Platform.Values[Key(own.Resource)] = "metric=77";
+                    Assert(!f.Runtime.Stop(true).Success && f.Runtime.HasPending, "Changed exact route silently adopted.");
+                    Assert(f.Platform.Values[Key(own.Resource)] == "metric=77" && f.Journal.Stored != null, "Changed route or recovery journal was lost.");
+                    Assert(!f.Journal.Stored.Entries.First(e => Key(e.Resource) == Key(own.Resource)).Restored, "Changed route marked restored.");
+                });
+                Test("cleanup-only read errors never mean a route is absent", delegate
+                {
+                    Fixture f = new Fixture(); f.Start(); f.Platform.FailCleanupRead = true;
+                    int removes = f.Platform.Calls.Count(c => c == "remove:Route4");
+                    Assert(!f.Runtime.Stop(true).Success && f.Runtime.HasPending && f.Journal.Stored != null, "Uncertain cleanup read ignored.");
+                    Assert(f.Platform.Calls.Count(c => c == "remove:Route4") == removes, "Unknown route deleted.");
+                    f.Platform.FailCleanupRead = false;
+                    Assert(f.Runtime.Stop(true).Success, "Verified explicit cleanup retry failed."); f.AssertClean();
+                });
+                Test("cleanup readback still rejects an exact route remaining after removal", delegate
+                {
+                    Fixture f = new Fixture(); f.Start();
+                    // Leave only route removal ineffective, not NRPT removal.
+                    f.Platform.BeforeRemove = delegate { f.Platform.LeaveRemovedResource = f.Platform.Calls.Last() == "remove:Route4"; };
+                    Assert(!f.Runtime.Stop(true).Success && f.Journal.Stored != null, "Failed route deletion was called clean.");
+                    Assert(f.Journal.Stored.Entries.Any(e => e.Resource.Kind == DualResourceKind.Route4 && !e.Restored), "Unremoved route abandoned.");
+                });
+                Test("cleanup-only read cannot bypass default-egress approval or DNS removal failure", delegate
+                {
+                    Fixture f = new Fixture(); f.Start();
+                    Assert(!f.Runtime.Stop(false).Success && f.Platform.CleanupReads == 0, "Unapproved stop entered route cleanup.");
+                    f.Platform.FailRemoveKind = DualResourceKind.Nrpt;
+                    Assert(!f.Runtime.Stop(true).Success && f.Platform.CleanupReads == 0 && f.Dns.Running, "Route cleanup or DNS stop preceded dependency removal.");
+                });
+                Test("worker guard reason survives structured runtime failure reporting", delegate
+                {
+                    Fixture f = new Fixture(); f.Start();
+                    f.Platform.BeforeRead = delegate
+                    {
+                        f.Platform.BeforeRead = null;
+                        throw new InvalidOperationException("双网命令失败；保留事务记录。 [worker_command:interface_identity_changed]");
+                    };
+                    Assert(!f.Dns.Callback(f.Dns.Generation, RuleTarget.Corporate, new[] { "192.0.2.94" }), "Guard failure was treated as success.");
+                    Assert(f.Runtime.LastFailure != null && f.Runtime.LastFailure.Code == "worker_command:interface_identity_changed", "Guard reason collapsed to exception type.");
+                    Assert(!f.Runtime.LastFailure.Deferred, "Identity failure was misclassified as transient timeout.");
+                });
                 Test("journal delete failure keeps retryable restored state", delegate
                 {
                     Fixture f = new Fixture(); f.Start(); f.Journal.FailDelete = true; Assert(!f.Runtime.Stop(true).Success && f.Runtime.HasPending, "Delete failure ignored.");
@@ -1036,7 +1484,7 @@ namespace FastLinkDirectTool.Tests
                     Fixture f = new Fixture(); int count = 0;
                     f.Platform.BeforeWrite = delegate { if (++count == 2) throw new Exception("fixture company metric failure"); };
                     Assert(!f.Runtime.Start(f.Request, true).Success && f.Runtime.HasPending && f.Runtime.State == "CleanupPending", "Partial metrics claimed protected.");
-                    Assert(f.Platform.Writes == 2 && f.Platform.Values[Key(new DualResource { Kind = DualResourceKind.Metric4, InterfaceId = Internet })] == "automatic=0;metric=5", "Partial failure restored external priority.");
+                    Assert(f.Platform.Writes == 2 && f.Platform.Values[Key(new DualResource { Kind = DualResourceKind.Metric4, InterfaceId = Internet })] == "automatic=0;metric=55", "Partial failure restored external priority.");
                     f.Platform.BeforeWrite = null; Assert(f.Runtime.Stop(true).Success, "Partial cleanup failed."); f.AssertClean();
                 });
                 Test("unverified external default or external metric edit never reports protection", delegate

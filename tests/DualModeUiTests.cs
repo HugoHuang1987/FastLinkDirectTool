@@ -17,8 +17,8 @@ namespace FastLinkDirectTool.Tests
         private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
         private sealed class FakeSession : IDualModeUiSession
         {
-            internal bool Active, Armed, Pending, FailStop, NullArm;
-            internal int Arms, Starts, Stops, Validations, Reviews, Archives;
+            internal bool Active, Armed, Pending, FailStop, NullArm, Recoverable, FailRecovery;
+            internal int Arms, Starts, Stops, Validations, Reviews, Archives, Resumes;
             internal bool ReviewAllowed, ArchiveFails;
             internal ModeRequest LastRequest;
             internal Action BeforeArm;
@@ -28,12 +28,14 @@ namespace FastLinkDirectTool.Tests
             public bool IsActive { get { return Active; } }
             public bool IsArmed { get { return Armed; } }
             public bool HasPending { get { return Pending; } }
+            public bool CanExplicitRecovery { get { return Recoverable && Pending && !Active && !Armed; } }
             private DualOperationResult Result(bool ok) { return new DualOperationResult { Success=ok, Pending=Pending, Message=ok?"fake success":"fake retained cleanup" }; }
             public DualOperationResult ValidateCurrent(){Validations++;return ValidateBehavior==null?Result(!Pending):ValidateBehavior();}
             public DualReconciliationReport ReviewStaleSession(){Reviews++;return new DualReconciliationReport{CanArchive=ReviewAllowed,HasJournal=true,Message="fake read-only review"};}
             public DualOperationResult ArchiveStaleSession(bool allowed){if(!allowed)throw new Exception("missing archive approval");Archives++;if(!ArchiveFails)Pending=false;return Result(!ArchiveFails);}
             public DualOperationResult Arm(ModeRequest request,bool allowed){if(!allowed)throw new Exception("missing permission");LastRequest=request;Arms++;if(BeforeArm!=null)BeforeArm();if(NullArm)return null;Armed=true;return Result(true);}
             public DualOperationResult Start(ModeRequest request,bool allowed){if(!allowed)throw new Exception("missing permission");LastRequest=request;Starts++;Armed=Active=true;return Result(true);}
+            public DualOperationResult ResumeAfterChange(ModeRequest request,bool allowed){if(!allowed)throw new Exception("missing recovery intent");LastRequest=request;Resumes++;if(!FailRecovery){Pending=false;Armed=Active=true;}return Result(!FailRecovery);}
             public DualOperationResult Stop(bool allowEgressChange){Interlocked.Increment(ref Stops);LastStopApproval=allowEgressChange;if(StopBehavior!=null)return StopBehavior();if(FailStop){Pending=true;return Result(false);}Active=Armed=Pending=false;return Result(true);}
         }
         private static void Pump(Func<bool> done)
@@ -59,7 +61,7 @@ namespace FastLinkDirectTool.Tests
         // the same actions after the daily UI labels have been simplified.
         private static Button Button(Form form,string text)
         {
-            if(text=="启用双网分流")text="开始分流";
+            if(text=="启用双网分流")return Field<Button>((DualModeForm)form,"enableAction");
             if(text=="停用 / 恢复清理")text="停止分流";
             return Controls(form).OfType<Button>().Single(b=>b.Text==text);
         }
@@ -241,7 +243,7 @@ namespace FastLinkDirectTool.Tests
                     form.Close();
                 }
                 SessionCases(source);
-                int exitCases=ExitCases(source)+ModeThreeAndArchiveCases(source)+RememberedPermissionCases(source)+TrayCases(source)+SimplifiedUiCases(source,args.Length==1?args[0]:null)+ExplicitIntentCases(source)+MainRuleEditorCases(source,args.Length==1?args[0]:null)+PreparedValidationCases(source);
+                int exitCases=ExitCases(source)+ModeThreeAndArchiveCases(source)+RememberedPermissionCases(source)+TrayCases(source)+SimplifiedUiCases(source,args.Length==1?args[0]:null)+ExplicitIntentCases(source)+MainRuleEditorCases(source,args.Length==1?args[0]:null)+PreparedValidationCases(source)+ExplicitRecoveryCases(source);
                 var migrated = DualRuleMigration.Propose(source);
                 Console.WriteLine("DUAL_UI_TESTS_OK "+(11+exitCases)+"; rules=" + migrated.Count + "; corporate=" + migrated.Count(r => r.Target == RuleTarget.Corporate) + "; internet=" + migrated.Count(r => r.Target == RuleTarget.Internet) + "; review=" + migrated.Count(r => r.Target == RuleTarget.Review));
                 return 0;
@@ -297,8 +299,84 @@ namespace FastLinkDirectTool.Tests
         }
         private static void AssertNoSessionWork(FakeSession fake,string context)
         {
-            if(fake.Arms!=0||fake.Starts!=0||fake.Stops!=0||fake.Validations!=0||fake.Reviews!=0||fake.Archives!=0)
+            if(fake.Arms!=0||fake.Starts!=0||fake.Resumes!=0||fake.Stops!=0||fake.Validations!=0||fake.Reviews!=0||fake.Archives!=0)
                 throw new Exception(context+" changed the fake network session");
+        }
+        private static int ExplicitRecoveryCases(List<string> source)
+        {
+            int passed=0;
+            foreach(bool fails in new[]{false,true})
+            {
+                var fake=new FakeSession{Pending=true,Recoverable=true,FailRecovery=fails};
+                int workerRecoveries=0;
+                using(var form=new DualModeForm(source,delegate{},true,fake,null,false,()=>true,true,delegate
+                {workerRecoveries++;if(fake.Resumes!=0||fake.Starts!=0)throw new Exception("worker check followed network action");}))
+                {
+                    HiddenShow(form);GrantPreviewPermission(form);
+                    if(Field<Button>(form,"enableAction").Text!="恢复分流")throw new Exception("Pending recovery action is not visible");
+                    Invoke(form,"MinimizeToTray");Invoke(form,"RestoreFromTray");
+                    AssertNoSessionWork(fake,"Showing recoverable state");
+                    Invoke(form,"PrepareWorkerForExplicitRecovery",false,false);
+                    Invoke(form,"PrepareWorkerForExplicitRecovery",true,true);
+                    if(workerRecoveries!=0)throw new Exception("visibility Prepare or launch recovered worker");
+                    Click(Field<Button>(form,"enableAction"));Pump(()=>!Field<bool>(form,"working"));
+                    if(workerRecoveries!=1||fake.Resumes!=1||fake.Starts!=0||fake.Arms!=0||fake.Stops!=0||fake.Archives!=0)
+                        throw new Exception("Explicit recovery did not use the guarded recovery boundary alone");
+                    if(fake.Pending!=fails||fake.Active==fails||Field<bool>(form,"automaticChecksPaused")!=fails)
+                        throw new Exception("Recovery success/failure presentation differs from runtime result");
+                    if(Field<Button>(form,"enableAction").Text!=(fails?"恢复分流":"开始分流"))
+                        throw new Exception("Recovery action label was not refreshed");
+                }
+                passed++;Console.WriteLine("PASS one explicit recovery action preserves priorities without Stop fails="+fails);
+            }
+            foreach(bool changeSession in new[]{false,true})
+            {
+                var fake=new FakeSession{Pending=true,Recoverable=true};int recoveries=0;
+                using(var form=new DualModeForm(source,delegate{},true,fake,null,false,()=>true,true,delegate
+                {
+                    recoveries++;
+                    if(changeSession){fake.Active=true;return;}
+                    throw new InvalidOperationException("fixture [worker_cleanup_pending]");
+                }))
+                {
+                    HiddenShow(form);GrantPreviewPermission(form);
+                    Invoke(form,"RefreshReadOnly");Pump(()=>!Field<bool>(form,"working"));
+                    if(recoveries!=0)throw new Exception("read-only polling recovered worker");
+                    Click(Field<Button>(form,"enableAction"));Pump(()=>!Field<bool>(form,"working"));
+                    if(recoveries!=1||fake.Resumes!=0||fake.Starts!=0||fake.Arms!=0||fake.Stops!=0||!Field<bool>(form,"automaticChecksPaused"))
+                        throw new Exception("worker failure or changed session reached network mutation");
+                }
+                passed++;Console.WriteLine("PASS explicit worker failure or changed paused identity never starts or resumes changeSession="+changeSession);
+            }
+            {
+                var fake=new FakeSession();int recoveries=0;
+                using(var form=new DualModeForm(source,delegate{},true,fake,null,false,()=>true,true,()=>recoveries++))
+                {
+                    HiddenShow(form);Click(Field<Button>(form,"enableAction"));Pump(()=>!Field<bool>(form,"working"));
+                    if(fake.Starts!=1||recoveries!=0)throw new Exception("ordinary fresh Start recovered worker");
+                }
+                passed++;Console.WriteLine("PASS ordinary fresh Start does not recover command worker");
+            }
+            foreach(bool preview in new[]{false,true})
+            {
+                bool rejected=false;
+                try{using(var form=new DualModeForm(source,delegate{},preview,null,null,false,null,false,delegate{})){} }
+                catch(ArgumentException){rejected=true;}
+                if(!rejected)throw new Exception("worker recovery injection escaped offline fake boundary");
+                passed++;Console.WriteLine("PASS worker recovery injection requires offline fake session preview="+preview);
+            }
+            {
+                var fake=new FakeSession{Pending=true,Recoverable=true};
+                using(var form=new DualModeForm(source,delegate{},true,fake,null,false,()=>true,true))
+                {
+                    HiddenShow(form);GrantPreviewPermission(form);
+                    Field<DataGridView>(form,"rules").Rows[0].Cells[1].Value="待确认";
+                    Click(Field<Button>(form,"enableAction"));Application.DoEvents();
+                    AssertNoSessionWork(fake,"Unclassified explicit recovery");
+                }
+                passed++;Console.WriteLine("PASS explicit recovery retains rule classification gate");
+            }
+            return passed;
         }
         private static void CaptureFixture(DualModeForm form,string path,string suffix)
         {

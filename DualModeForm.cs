@@ -15,8 +15,10 @@ namespace FastLinkDirectTool.Modes
         bool IsActive { get; }
         bool IsArmed { get; }
         bool HasPending { get; }
+        bool CanExplicitRecovery { get; }
         DualOperationResult ValidateCurrent();
         DualOperationResult Start(ModeRequest request, bool manualAllowed);
+        DualOperationResult ResumeAfterChange(ModeRequest request, bool manualAllowed);
         DualOperationResult Arm(ModeRequest request, bool manualAllowed);
         DualOperationResult Stop(bool allowEgressChange);
         DualReconciliationReport ReviewStaleSession();
@@ -39,6 +41,7 @@ namespace FastLinkDirectTool.Modes
         private readonly Func<bool> previewStopApproval;
         private readonly Func<bool> previewPermissionApproval;
         private readonly bool previewExplicitIntent;
+        private readonly Action previewWorkerRecovery;
         private readonly Label modeNotice = new Label();
         private readonly Label connectionSummary = new Label();
         private readonly Label ruleHint = new Label();
@@ -64,7 +67,7 @@ namespace FastLinkDirectTool.Modes
         public bool RequestedApplicationExit { get; private set; }
         private bool LegacySelected { get { return mode.SelectedIndex == 0; } }
 
-        internal DualModeForm(IEnumerable<string> sourceRules, Action<string> logger, bool previewOnly = false, IDualModeUiSession previewSession = null, Func<bool> previewStopApproval = null, bool prepareOnOpen = false, Func<bool> previewPermissionApproval = null, bool previewExplicitIntent = false)
+        internal DualModeForm(IEnumerable<string> sourceRules, Action<string> logger, bool previewOnly = false, IDualModeUiSession previewSession = null, Func<bool> previewStopApproval = null, bool prepareOnOpen = false, Func<bool> previewPermissionApproval = null, bool previewExplicitIntent = false, Action previewWorkerRecovery = null)
         {
             // Keep this modal window's taskbar style fixed before creating its
             // handle. Changing ShowInTaskbar while ShowDialog is running can
@@ -74,11 +77,13 @@ namespace FastLinkDirectTool.Modes
             if (previewSession != null && !previewOnly) throw new ArgumentException("Session injection is only supported by offline UI tests.");
             if (previewStopApproval != null && !previewOnly) throw new ArgumentException("Approval injection is only supported by offline UI tests.");
             if ((previewPermissionApproval != null || previewExplicitIntent) && (!previewOnly || previewSession == null)) throw new ArgumentException("Explicit intent injection requires an offline fake session.");
+            if (previewWorkerRecovery != null && (!previewOnly || previewSession == null)) throw new ArgumentException("Worker recovery injection requires an offline fake session.");
             offlinePreview = previewOnly;
             injectedPreviewSession = previewSession != null;
             this.previewStopApproval = previewStopApproval;
             this.previewPermissionApproval = previewPermissionApproval;
             this.previewExplicitIntent = previewExplicitIntent;
+            this.previewWorkerRecovery = previewWorkerRecovery;
             log = logger ?? delegate { };
             profile = offlinePreview ? new DualModeProfile { Rules = DualRuleMigration.Propose(sourceRules) } : DualProfileStore.Load(sourceRules);
             platform = offlinePreview ? new DualNetworkWindowsPlatform(delegate { throw new InvalidOperationException("Offline UI cannot execute commands."); },
@@ -111,6 +116,12 @@ namespace FastLinkDirectTool.Modes
             mode.Dock = corporate.Dock = internet.Dock = DockStyle.Fill;
             mode.Items.AddRange(new object[] { "模式一：FastLink 代理 + 指定目标直连", "模式二：有线公司内网 + Wi-Fi 外网", "模式三：Wi-Fi 公司内网 + 有线外网" });
             mode.SelectedIndex = profile.Mode == WorkMode.WifiCorporateWiredInternet ? 2 : 1;
+            // The selector boxes start empty and are only refilled by a successful
+            // read-only check. That check needs a ModeRequest, which reads the
+            // selectors back, so an empty box makes every request fail with
+            // "must choose two different physical interface IDs" and the boxes
+            // never fill. Prime them from the saved GUIDs before anything runs.
+            PrimeInterfaceSelectors();
             modeRow.Controls.Add(new Label { Text = "工作模式", AutoSize = true }, 0, 0); modeRow.Controls.Add(mode, 1, 0);
             roles.Controls.Add(new Label { Text = "公司接口", AutoSize = true }, 0, 0); roles.Controls.Add(corporate, 1, 0);
             roles.Controls.Add(new Label { Text = "互联网接口", AutoSize = true }, 0, 1); roles.Controls.Add(internet, 1, 1);
@@ -320,8 +331,10 @@ namespace FastLinkDirectTool.Modes
             public bool IsActive { get { return value.IsActive; } }
             public bool IsArmed { get { return value.IsArmed; } }
             public bool HasPending { get { return value.HasPending; } }
+            public bool CanExplicitRecovery { get { return value.CanExplicitRecovery; } }
             public DualOperationResult ValidateCurrent() { return value.ValidateCurrent(); }
             public DualOperationResult Start(ModeRequest request, bool manualAllowed) { return value.Start(request, manualAllowed); }
+            public DualOperationResult ResumeAfterChange(ModeRequest request, bool manualAllowed) { return value.ResumeAfterChange(request, manualAllowed); }
             public DualOperationResult Arm(ModeRequest request, bool manualAllowed) { return value.Arm(request, manualAllowed); }
             public DualOperationResult Stop(bool allowEgressChange) { return value.Stop(allowEgressChange); }
             public DualReconciliationReport ReviewStaleSession() { return value.ReviewStaleSession(); }
@@ -332,8 +345,10 @@ namespace FastLinkDirectTool.Modes
             public bool IsActive { get { return false; } }
             public bool IsArmed { get { return false; } }
             public bool HasPending { get { return false; } }
+            public bool CanExplicitRecovery { get { return false; } }
             public DualOperationResult ValidateCurrent() { throw new InvalidOperationException("Preview cannot inspect runtime."); }
             public DualOperationResult Start(ModeRequest request, bool manualAllowed) { throw new InvalidOperationException("Preview cannot start."); }
+            public DualOperationResult ResumeAfterChange(ModeRequest request, bool manualAllowed) { throw new InvalidOperationException("Preview cannot recover."); }
             public DualOperationResult Arm(ModeRequest request, bool manualAllowed) { throw new InvalidOperationException("Preview cannot prepare."); }
             public DualOperationResult Stop(bool allowEgressChange) { throw new InvalidOperationException("Preview cannot stop."); }
             public DualReconciliationReport ReviewStaleSession() { throw new InvalidOperationException("Preview cannot review a real journal."); }
@@ -379,12 +394,12 @@ namespace FastLinkDirectTool.Modes
         {
             int elapsed = Math.Max(0, (int)(DateTime.UtcNow - workingSinceUtc).TotalSeconds);
             string state = working ? "正在处理，已用 " + elapsed + " 秒（请勿重复启动）" : session.IsActive ? "分流运行中" :
-                session.IsArmed && preparedVerificationPending ? "准备状态待核验，尚未确认有效" : session.HasPending ? "需要检查恢复记录" :
+                session.IsArmed && preparedVerificationPending ? "准备状态待核验，尚未确认有效" : session.CanExplicitRecovery ? "分流已暂停，可点击“恢复分流”重新检测" : session.HasPending ? "需要检查恢复记录" :
                 session.IsArmed ? "已准备，尚未开始分流" : "尚未开始";
             string corp = corporate.SelectedItem == null ? "未选择（请在设置中指定）" : corporate.SelectedItem.ToString();
             string net = internet.SelectedItem == null ? "未选择（请在设置中指定）" : internet.SelectedItem.ToString();
             connectionSummary.Text = "公司内网：" + corp + "\r\n互联网：" + net;
-            modeNotice.Text = LegacySelected ? LegacyNotice : state + "\r\n点击“开始分流”表示公司网络已完成准入；外网连通性由程序检测。模式二 / 三不与 FastLink / aTrust 同时开启。";
+            modeNotice.Text = LegacySelected ? LegacyNotice : state + "\r\n点击“开始分流”或“恢复分流”表示公司网络已完成准入；外网连通性由程序检测。模式二 / 三不与 FastLink / aTrust 同时开启。";
             ruleHint.Text = LegacySelected ? "这里保留双网草稿；切换到模式一后管理原 FastLink 规则。" :
                 working || HasOwnedState ? "规则可直接查看；修改前请先停止分流并完成清理。" :
                 "直接修改下表并保存。新增规则需自行选择“公司内网”或“互联网”。";
@@ -417,7 +432,7 @@ namespace FastLinkDirectTool.Modes
             stopAction.Enabled = !value && HasOwnedState;
             archiveAction.Enabled = !value && !session.IsActive && !session.IsArmed && session.HasPending;
             exitAction.Enabled = true;
-            enableAction.Text = LegacySelected ? "切换到模式一" : "开始分流";
+            enableAction.Text = LegacySelected ? "切换到模式一" : session.CanExplicitRecovery ? "恢复分流" : "开始分流";
             stopAction.Text = "停止分流";
             UpdateStatusSummary();
             if (!value && closeQueued && !allowClose && !IsDisposed)
@@ -539,6 +554,34 @@ namespace FastLinkDirectTool.Modes
                 // Never automatically substitute a different adapter by name or guessed role.
             } } finally { updatingChoices = false; }
         }
+        // The interface selectors start empty. The read-only check builds a
+        // ModeRequest from them, so an empty selector makes every request fail
+        // with "must choose two different physical interface IDs" and the boxes
+        // never get populated. Seed them from the saved GUIDs so the very first
+        // check can succeed. This only restores the user's own saved choice; it
+        // never assigns a role to an adapter and never guesses by name.
+        private void PrimeInterfaceSelectors()
+        {
+            bool corporateSet = PrimeOne(corporate, profile.CorporateAdapterId);
+            bool internetSet = PrimeOne(internet, profile.InternetAdapterId);
+            if (corporateSet && internetSet &&
+                string.Equals(profile.CorporateAdapterId, profile.InternetAdapterId, StringComparison.OrdinalIgnoreCase))
+            {
+                // A saved profile naming one adapter for both roles cannot drive a
+                // dual split; leave both unselected so the operator chooses.
+                corporate.SelectedIndex = -1;
+                internet.SelectedIndex = -1;
+            }
+        }
+        private static bool PrimeOne(ComboBox box, string id)
+        {
+            box.Items.Clear();
+            if (string.IsNullOrWhiteSpace(id)) return false;
+            AdapterChoice choice = new AdapterChoice { Id = id, Text = "（等待读取网卡…）" };
+            box.Items.Add(choice);
+            box.SelectedIndex = 0;
+            return true;
+        }
         private static string Topology(ModeRequest request, NetworkSnapshot snapshot)
         {
             return string.Join("|", snapshot.Adapters.Where(a => a.Id == request.CorporateAdapterId || a.Id == request.InternetAdapterId)
@@ -558,7 +601,7 @@ namespace FastLinkDirectTool.Modes
                     if (t.IsFaulted || (!t.IsFaulted && t.Result.Pending)) { automaticChecksPaused = true; closeQueued = false; }
                     if (t.IsFaulted) Tell("状态核验未完成：" + t.Exception.GetBaseException().Message);
                     else Tell((t.Result.Pending ? "分流已暂停；" : "") + t.Result.Message +
-                        (t.Result.Pending ? " 可在设置中查看日志或停止并恢复。" : ""));
+                        (t.Result.Pending ? session.CanExplicitRecovery ? " 可点击“恢复分流”重新检测并恢复；不会先恢复原网卡优先级。" : " 可在设置中查看日志或停止并恢复。" : ""));
                 }));
                 return;
             }
@@ -584,7 +627,7 @@ namespace FastLinkDirectTool.Modes
                 }
                 NetworkSnapshot snapshot = platform.Capture();
                 ModePlan plan = NetworkModePlanner.Build(request, snapshot);
-                string state = session.HasPending ? "存在待恢复记录，请先点“停用 / 恢复清理”。" : session.IsActive ? "双网分流运行中；尚需实际业务验收。" : session.IsArmed ? "已执行准备，尚未启用域名分流；请核实公司路由与准入后，手动点击启用。" : "未启用：" + string.Join("；", plan.Blockers.Take(5).ToArray());
+                string state = session.CanExplicitRecovery ? "分流已暂停；点击“恢复分流”重新检测并恢复。" : session.HasPending ? "存在待恢复记录，请先检查日志或安全停止。" : session.IsActive ? "双网分流运行中；尚需实际业务验收。" : session.IsArmed ? "已执行准备，尚未启用域名分流；请核实公司路由与准入后，手动点击启用。" : "未启用：" + string.Join("；", plan.Blockers.Take(5).ToArray());
                 return Tuple.Create(snapshot, state);
             }).ContinueWith(t => CompleteOnUi(delegate
             {
@@ -645,6 +688,7 @@ namespace FastLinkDirectTool.Modes
             bool verified = false;
             Task.Run(delegate
             {
+                bool explicitRecovery = PrepareWorkerForExplicitRecovery(enable, explicitLaunchAction);
                 if (!offlinePreview)
                 {
                     platform.InternetConfirmed = false;
@@ -654,7 +698,9 @@ namespace FastLinkDirectTool.Modes
                     NetworkSnapshot ready = platform.Capture();
                     if (beforeTopology != Topology(request, ready) || ready.StableSeconds < 8)
                         throw new InvalidOperationException("网络仍在变化，未执行本次操作；请稳定后重试。");
-                    if (ready.SystemProxyActive || ready.TunnelActive || ready.OtherDnsPolicyPresent || NetworkModePlanner.Ipv6CompatibilityBlocker(request, ready) != null)
+                    if (ready.SystemProxyActive || ready.OtherDnsPolicyPresent ||
+                        (ready.TunnelActive && ready.TunnelOwnsDefaultRoute != false) ||
+                        NetworkModePlanner.Ipv6CompatibilityBlocker(request, ready) != null)
                         throw new InvalidOperationException("存在代理、隧道、其他 DNS 策略或不兼容的 IPv6 出口，未执行准备。");
                     DualInternetProbeResult proof = new DualInternetProbe().Verify(request.InternetAdapterId, ready);
                     if (!proof.Success) throw new InvalidOperationException(proof.Message);
@@ -664,7 +710,9 @@ namespace FastLinkDirectTool.Modes
                     platform.ConfirmInternetForCurrentTopology();
                     verified = true;
                 }
-                DualOperationResult r = enable ? session.Start(request, true) : session.Arm(request, true);
+                if (explicitRecovery && (!session.CanExplicitRecovery || session.IsActive || session.IsArmed || !session.HasPending))
+                    throw new InvalidOperationException("原暂停会话已变化，取消本次恢复；未启动新会话。");
+                DualOperationResult r = enable ? (explicitRecovery ? session.ResumeAfterChange(request, true) : session.Start(request, true)) : session.Arm(request, true);
                 return r;
             }).ContinueWith(t => CompleteOnUi(delegate
             {
@@ -674,6 +722,19 @@ namespace FastLinkDirectTool.Modes
                 if (!offlinePreview) externalOk.Checked = verified;
                 Tell(t.IsFaulted ? "操作未完成：" + t.Exception.GetBaseException().Message : t.Result == null ? "未收到操作结果；未视为成功，可重试。" : t.Result.Message);
             }));
+        }
+        private bool PrepareWorkerForExplicitRecovery(bool enable, bool explicitLaunchAction)
+        {
+            if (!enable || explicitLaunchAction || !session.CanExplicitRecovery) return false;
+            if (session.IsActive || session.IsArmed || !session.HasPending)
+                throw new InvalidOperationException("仅允许恢复原助手的已暂停会话。");
+            if (offlinePreview)
+            {
+                // No production worker is reachable from preview/fake tests.
+                if (previewWorkerRecovery != null) previewWorkerRecovery();
+            }
+            else platform.PrepareExplicitWorkerRecovery(true, true);
+            return true;
         }
         private bool PrepareExplicitIntent(bool enable, bool explicitLaunchAction)
         {

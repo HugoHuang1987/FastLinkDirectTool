@@ -23,5 +23,9 @@ diagnostics/latest-*.txt
 diagnostics/anydesk/
 backups/
 codex_tasks/
+# Multi-executor handoff ledger: local working state (process ids, hashes,
+# adapter names). The durable record lives in the task directory; the tool
+# itself (Handoff-State.ps1) is versioned.
+handoff/
 .env
 .env.*

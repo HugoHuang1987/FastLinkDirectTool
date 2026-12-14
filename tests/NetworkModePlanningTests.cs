@@ -181,6 +181,49 @@ namespace FastLinkDirectTool.Tests
             { NetworkSnapshot s = Snapshot(); s.Adapters.Add(null); s.Adapters.Add(new AdapterSnapshot { Id = "irrelevant", Kind = LinkKind.Wifi }); s.Adapters.Reverse(); Ready(NetworkModePlanner.Build(Request(), s)); });
             SnapshotBlock("system proxy conflict blocks without editing proxy", s => s.SystemProxyActive = true);
             SnapshotBlock("TUN conflict blocks without stopping VPN", s => s.TunnelActive = true);
+            // Coexistence with a split-tunnel VPN. The distinction only matters
+            // when the capture positively proved the tunnel does NOT own a broad
+            // default route; every uncertain case must keep blocking.
+            SnapshotBlock("tunnel blocks when default-route ownership is unestablished", s => { s.TunnelActive = true; s.TunnelOwnsDefaultRoute = null; });
+            SnapshotBlock("tunnel blocks when it owns the default route", s => { s.TunnelActive = true; s.TunnelOwnsDefaultRoute = true; });
+            Test("default-route ownership is irrelevant without a tunnel", delegate
+            { NetworkSnapshot s = Snapshot(); s.TunnelActive = false; s.TunnelOwnsDefaultRoute = true; Ready(NetworkModePlanner.Build(Request(), s)); });
+            Test("split-tunnel VPN coexists when it provably keeps the default exit", delegate
+            {
+                NetworkSnapshot s = Snapshot(); s.TunnelActive = true; s.TunnelOwnsDefaultRoute = false;
+                ModePlan plan = NetworkModePlanner.Build(Request(), s);
+                Ready(plan);
+                Assert(plan.Warnings.Any(w => w.Contains("未接管默认出口")), "Split-tunnel coexistence was not disclosed to the user.");
+            });
+            Test("split-tunnel coexistence never relaxes any other gate", delegate
+            {
+                // Each remaining gate must still block on its own while the
+                // split-tunnel VPN is present.
+                foreach (Action<NetworkSnapshot> mutation in new Action<NetworkSnapshot>[]
+                {
+                    s => s.SystemProxyActive = true,
+                    s => s.CleanupPending = true,
+                    s => s.OtherDnsPolicyPresent = true,
+                    s => s.CorporateAdmissionVerified = false,
+                    s => s.DualConnectionAllowed = false,
+                    s => s.InternetReachabilityVerified = false,
+                    s => s.ExternalDefaultPreferred = false,
+                    s => s.StableSeconds = 0
+                })
+                {
+                    NetworkSnapshot s = Snapshot(); s.TunnelActive = true; s.TunnelOwnsDefaultRoute = false;
+                    mutation(s);
+                    ModePlan plan = NetworkModePlanner.Build(Request(), s);
+                    Assert(!plan.CanSimulate && plan.Blockers.Count > 0, "Split-tunnel coexistence weakened another safety gate.");
+                }
+            });
+            Test("split-tunnel coexistence also applies to the preparation gate", delegate
+            {
+                NetworkSnapshot s = Snapshot(); s.TunnelActive = true; s.TunnelOwnsDefaultRoute = false;
+                s.CorporateAdmissionVerified = false;
+                ModePlan plan = NetworkModePlanner.BuildPreparation(Request(), s);
+                Assert(plan.CanSimulate, "Preparation should still be reachable beside a split-tunnel VPN.");
+            });
             SnapshotBlock("pending cleanup blocks all new intentions", s => s.CleanupPending = true);
             SnapshotBlock("foreign DNS policy blocks takeover", s => s.OtherDnsPolicyPresent = true);
             SnapshotBlock("unverified corporate admission blocks", s => s.CorporateAdmissionVerified = false);
@@ -356,28 +399,28 @@ namespace FastLinkDirectTool.Tests
 
         private static void RouterTests()
         {
-            Test("unmatched public domain defaults to internet", delegate { Routed(Decision(Request().Rules, "public.example.test", "203.0.113.80"), RuleTarget.Internet); });
-            Test("null rules do not infer corporate destinations", delegate { Routed(Decision(null, "public.example.test"), RuleTarget.Internet); });
+            Test("unmatched domain defaults to corporate because Wi-Fi is the default exit", delegate { Routed(Decision(Request().Rules, "public.example.test", "203.0.113.80"), RuleTarget.Corporate); });
+            Test("null rules still yield the documented corporate default", delegate { Routed(Decision(null, "public.example.test", "203.0.113.80"), RuleTarget.Corporate); });
             Test("exact corporate host matches case and terminal dot", delegate { Routed(Decision(Request().Rules, "PORTAL.CORP.EXAMPLE.TEST.", "10.20.0.50"), RuleTarget.Corporate); });
-            Test("exact match does not capture a subdomain", delegate { Routed(Decision(Request().Rules, "child.portal.corp.example.test", "203.0.113.80"), RuleTarget.Internet); });
+            Test("exact match does not capture a subdomain", delegate { Routed(Decision(Request().Rules, "child.portal.corp.example.test", "203.0.113.80"), RuleTarget.Corporate); });
             Test("suffix includes apex and descendants only", delegate
             {
                 ModeRule[] r = { Rule(".corp.example.test", RuleTarget.Corporate) };
                 Routed(Decision(r, "corp.example.test", "10.20.0.50"), RuleTarget.Corporate);
                 Routed(Decision(r, "a.b.corp.example.test", "10.20.0.50"), RuleTarget.Corporate);
-                Routed(Decision(r, "notcorp.example.test", "203.0.113.80"), RuleTarget.Internet);
+                Routed(Decision(r, "notcorp.example.test", "203.0.113.80"), RuleTarget.Corporate);
             });
             Test("star suffix excludes apex but includes subdomains", delegate
             {
                 ModeRule[] r = { Rule("*.corp.example.test", RuleTarget.Corporate) };
                 Routed(Decision(r, "a.corp.example.test", "10.20.0.50"), RuleTarget.Corporate);
-                Routed(Decision(r, "corp.example.test", "203.0.113.80"), RuleTarget.Internet);
+                Routed(Decision(r, "corp.example.test", "203.0.113.80"), RuleTarget.Corporate);
             });
             Test("question-mark wildcard retains one-character semantics", delegate
             {
                 ModeRule[] r = { Rule("wiki?.corp.example.test", RuleTarget.Corporate) };
                 Routed(Decision(r, "wiki1.corp.example.test", "10.20.0.50"), RuleTarget.Corporate);
-                Routed(Decision(r, "wiki12.corp.example.test", "203.0.113.80"), RuleTarget.Internet);
+                Routed(Decision(r, "wiki12.corp.example.test", "203.0.113.80"), RuleTarget.Corporate);
             });
             Test("exact exception outranks suffix regardless list order", delegate
             {
@@ -409,7 +452,7 @@ namespace FastLinkDirectTool.Tests
             }
             Test("public answer validation also rejects fake-IP", delegate { Rejected(Decision(Request().Rules, "public.example.test", "198.18.0.1")); });
             Test("fake-IP adjacent public blocks are not overblocked", delegate
-            { Routed(Decision(Request().Rules, "public.example.test", "198.17.255.254", "198.20.0.1"), RuleTarget.Internet); });
+            { Routed(Decision(Request().Rules, "public.example.test", "198.17.255.254", "198.20.0.1"), RuleTarget.Corporate); });
             Test("null or wildcard request host rejected", delegate
             { Rejected(Decision(Request().Rules, null)); Rejected(Decision(Request().Rules, "*.corp.example.test")); });
             Test("URL rule extracts only host", delegate
@@ -418,7 +461,7 @@ namespace FastLinkDirectTool.Tests
             {
                 ModeRule[] r = { Rule("http://10.20.0.50/path", RuleTarget.Corporate) };
                 Routed(Decision(r, "10.20.0.50", "10.20.0.50"), RuleTarget.Corporate);
-                Routed(Decision(r, "10.20.0.51", "10.20.0.51"), RuleTarget.Internet);
+                Routed(Decision(r, "10.20.0.51", "10.20.0.51"), RuleTarget.Corporate);
             });
             Test("router does not mutate answer list or rules", delegate
             {
