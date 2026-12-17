@@ -29,6 +29,17 @@ namespace FastLinkDirectTool.Modes
         string Read(DualResource resource);
         void Write(DualResource resource, string value);
         void Remove(DualResource resource);
+        // False signals a competing resource. Never claim it or advertise
+        // a working split when the requested route could not be established.
+        bool TryWriteOwnership(DualResource resource, string value, bool absentBefore);
+    }
+
+    // Reserved for a positive worker receipt that the command stopped before
+    // its first mutation. A timeout, ambiguous response or later failed chunk
+    // must never use this path.
+    internal sealed class DualNoWriteConflictException : InvalidOperationException
+    {
+        internal DualNoWriteConflictException(string message) : base(message) { }
     }
 
     // Optional batch write for IPv4 routes. Same reasoning as NRPT: each route
@@ -42,7 +53,9 @@ namespace FastLinkDirectTool.Modes
     // command reads every destination back and fails if any does not match.
     public interface IDualBatchRoutePlatform
     {
-        void WriteRouteBatch(IList<DualRouteSpec> routes);
+        // One receipt per destination. Only true proves a new creation.
+        IDictionary<string, bool> WriteRouteBatch(IList<DualRouteSpec> routes);
+        void VerifyRouteBatch(IList<DualRouteSpec> routes);
     }
 
     public sealed class DualRouteSpec
@@ -75,6 +88,25 @@ namespace FastLinkDirectTool.Modes
         string ReadForCleanup(DualResource resource);
     }
 
+    // Batch undo must read back every exact tuple. An unconfirmed route may
+    // only be observed absent. NRPT also carries an exact session marker.
+    public interface IDualBatchCleanupPlatform
+    {
+        void CleanupBatch(IList<DualJournalEntry> entries, string owner, bool verifyOnly);
+    }
+
+    // Strict read-only recovery preflight. An external competing destination
+    // blocks reactivation even when it need not block exact-tuple cleanup.
+    public interface IDualRecoveryInspectionPlatform
+    {
+        void VerifyRecoveryBatch(IList<DualJournalEntry> entries, string owner);
+    }
+
+    public interface IDualOrphanInspectionPlatform
+    {
+        int CountUntrackedNrpt();
+    }
+
     public sealed class DualJournalEntry
     {
         public DualResource Resource { get; set; }
@@ -92,6 +124,9 @@ namespace FastLinkDirectTool.Modes
         public long Generation { get; set; }
         public string Phase { get; set; }
         public List<DualJournalEntry> Entries { get; set; }
+        // Observation metadata, never serialized into a session or used for
+        // in-memory transaction comparisons. Only file retirement needs it.
+        internal string LoadedBytesSha256;
         public DualJournalDocument() { Version = 1; Entries = new List<DualJournalEntry>(); }
     }
 
@@ -186,6 +221,7 @@ namespace FastLinkDirectTool.Modes
         private volatile string state = "Idle";
         private volatile DualRuntimeFailure lastFailure;
         private volatile bool pendingPersistenceFailed;
+        private string pendingPersistenceStage;
         private string explicitRecoveryJournalFingerprint;
         private string lastPersistedJournalFingerprint;
         private long mutationVersion;
@@ -196,12 +232,16 @@ namespace FastLinkDirectTool.Modes
         // Null means the original operation still needs its own full retry.
         private readonly Dictionary<string, DualResource> unverifiedReadOperations = new Dictionary<string, DualResource>(StringComparer.Ordinal);
         private const int MaximumReadFailures = 3, MaximumUnverifiedSeconds = 30, ReadRetrySeconds = 5;
+
         private readonly Dictionary<uint, RuleTarget> confirmedAddressTargets = new Dictionary<uint, RuleTarget>();
         private readonly Dictionary<uint, DateTime> addressVerifiedAt = new Dictionary<uint, DateTime>();
         private readonly Dictionary<uint, DualResource> addressRoutes = new Dictionary<uint, DualResource>();
         private readonly Dictionary<string, DualResource> confirmedRoutes = new Dictionary<string, DualResource>(StringComparer.Ordinal);
         private readonly Dictionary<string, DateTime> routeVerifiedAt = new Dictionary<string, DateTime>(StringComparer.Ordinal);
         private readonly HashSet<string> borrowedResources = new HashSet<string>(StringComparer.Ordinal);
+
+        // Destinations another component already owns. Recorded for the status
+        // view and never written, borrowed, or removed by this tool.
         private int validationCalls, routeAuditIndex;
         private const int MaximumResources = 4096;
 
@@ -309,7 +349,9 @@ namespace FastLinkDirectTool.Modes
                 {
                     if (snapshot == null)
                     {
-                        ArmCore(requested);
+                        // A direct Start already has admission. Install static paths
+                        // once, after confirming the post-metric network snapshot.
+                        ArmCore(requested, platform is IDualBatchRoutePlatform);
                         snapshot = platform.Capture();
                         ValidateStartSnapshot(request, snapshot);
                         document.Generation = ++generation;
@@ -331,6 +373,7 @@ namespace FastLinkDirectTool.Modes
                     IDualBatchNrptPlatform batch = platform as IDualBatchNrptPlatform;
                     if (batch != null)
                     {
+                        var additions = new List<DualJournalEntry>();
                         List<string> namespaces = OwnedNamespaces(request).ToList();
                         // Journal first, exactly as the per-resource path does, so a
                         // partial batch is still fully undoable.
@@ -339,11 +382,20 @@ namespace FastLinkDirectTool.Modes
                             DualResource resource = new DualResource { Kind = DualResourceKind.Nrpt, Namespace = ns, Owner = document.Owner };
                             if (document.Entries.Any(delegate(DualJournalEntry e) { return !e.Restored && ResourceKey(e.Resource) == ResourceKey(resource); })) continue;
                             if (document.Entries.Count + borrowedResources.Count >= MaximumResources) throw new InvalidOperationException("达到会话资源上限。");
-                            document.Entries.Add(new DualJournalEntry { Resource = resource, Before = null,
-                                After = "server=127.0.0.1;owner=" + document.Owner });
+                            DualJournalEntry entry = new DualJournalEntry { Resource = resource, Before = null,
+                                After = "server=127.0.0.1;owner=" + document.Owner };
+                            document.Entries.Add(entry);
+                            additions.Add(entry);
                         }
                         PersistJournal(document);
-                        batch.WriteNrptBatch(namespaces, document.Owner);
+                        try { batch.WriteNrptBatch(namespaces, document.Owner); }
+                        catch (DualNoWriteConflictException)
+                        {
+                            WithdrawUnwritten(additions);
+                            throw;
+                        }
+                        foreach (DualJournalEntry entry in additions) entry.Applied = true;
+                        PersistJournal(document);
                     }
                     else
                     {
@@ -463,14 +515,29 @@ namespace FastLinkDirectTool.Modes
         private static void ValidateExplicitRecoverySnapshot(ModeRequest requested, NetworkSnapshot snapshot)
         {
             ValidateStartSnapshot(requested, snapshot);
-            if (!snapshot.DefaultExitVerified && !snapshot.ExternalDefaultPreferred)
+            if (!NetworkModePlanner.IsExpectedDefault(requested, snapshot))
                 throw new InvalidOperationException("当前默认出口未按规则确认，不能原位恢复。");
+        }
+
+        private bool VerifyRecoveryBatches(DualJournalDocument source)
+        {
+            IDualRecoveryInspectionPlatform inspect = platform as IDualRecoveryInspectionPlatform;
+            if (inspect == null) return false;
+            foreach (DualResourceKind kind in new[] { DualResourceKind.Nrpt, DualResourceKind.Route4 })
+            {
+                var entries = source.Entries.Where(e => e.Resource.Kind == kind).ToList();
+                for (int i = 0; i < entries.Count; i += 96)
+                    inspect.VerifyRecoveryBatch(entries.GetRange(i, Math.Min(96, entries.Count - i)), source.Owner);
+            }
+            return true;
         }
 
         private void VerifyRecoveryResources()
         {
+            bool verified = VerifyRecoveryBatches(document);
             foreach (DualJournalEntry entry in document.Entries)
             {
+                if (verified && entry.Resource.Kind != DualResourceKind.Metric4) continue;
                 string current = platform.Read(entry.Resource);
                 if (ResourceValuesEqual(entry.Resource, current, entry.Before)) continue;
                 if (entry.Restored || !ResourceValuesEqual(entry.Resource, current, entry.After) ||
@@ -484,6 +551,7 @@ namespace FastLinkDirectTool.Modes
 
         private void VerifyRestoredDependencies(DualResourceKind kind)
         {
+            if (TryCleanupBatch(kind, true)) return;
             foreach (DualJournalEntry entry in document.Entries.Where(e => e.Resource.Kind == kind))
                 if (!entry.Restored || !ResourceValuesEqual(entry.Resource, ReadCleanupResource(entry.Resource), entry.Before))
                     throw new InvalidOperationException("依赖清理尚未通过完整读回，保留原会话。");
@@ -528,9 +596,10 @@ namespace FastLinkDirectTool.Modes
                 !metrics.Any(e => string.Equals(e.Resource.InterfaceId, requested.InternetAdapterId, StringComparison.OrdinalIgnoreCase) && e.After == InternetMetricValue) ||
                 !metrics.Any(e => string.Equals(e.Resource.InterfaceId, requested.CorporateAdapterId, StringComparison.OrdinalIgnoreCase) && e.After == CorporateMetricValue))
                 throw new InvalidOperationException("旧会话没有完整、归属明确的两项接口跃点，保留当前设置。");
-            foreach (DualJournalEntry entry in stored.Entries.Where(e => e.Resource.Kind != DualResourceKind.Metric4))
-                if (!entry.Restored || platform.Read(entry.Resource) != null)
-                    throw new InvalidOperationException("旧会话的路由或 DNS 规则仍在或尚未核验清理，保留当前设置。");
+            var dependencies = stored.Entries.Where(e => e.Resource.Kind != DualResourceKind.Metric4).ToList();
+            if (dependencies.Any(e => !e.Restored) ||
+                (!VerifyRecoveryBatches(stored) && dependencies.Any(e => platform.Read(e.Resource) != null)))
+                throw new InvalidOperationException("旧会话的路由或 DNS 规则仍在或尚未核验清理，保留当前设置。");
             NetworkSnapshot ready = platform.Capture();
             VerifySnapshotUnchanged(requested, first, ready);
             foreach (DualJournalEntry entry in metrics)
@@ -552,6 +621,19 @@ namespace FastLinkDirectTool.Modes
             return ready;
         }
 
+        private DualOperationResult NoJournal()
+        {
+            IDualOrphanInspectionPlatform inspect = platform as IDualOrphanInspectionPlatform;
+            int count = inspect == null ? 0 : inspect.CountUntrackedNrpt();
+            if (count > 0)
+            {
+                pending = true; state = "CleanupPending";
+                return Result(false, "缺少恢复日志，发现 " + count + " 条带工具标记的 DNS 规则，归属待核实，已保留。");
+            }
+            pending = false; state = "Idle";
+            return Result(true, "没有待恢复日志。");
+        }
+
         public DualOperationResult Stop(bool allowDefaultRouteChange)
         {
             lock (sync)
@@ -561,7 +643,7 @@ namespace FastLinkDirectTool.Modes
                     if (document == null)
                     {
                         DualJournalDocument loaded = journal.Load();
-                        if (loaded == null) { pending = false; state = "Idle"; return Result(true, "本执行器没有待清理的会话。"); }
+                        if (loaded == null) return NoJournal();
                         ModeRequest recoveredRequest = RequestFromJournal(loaded);
                         ValidateJournal(loaded, recoveredRequest);
                         document = loaded; request = recoveredRequest;
@@ -589,10 +671,10 @@ namespace FastLinkDirectTool.Modes
                 {
                     ValidateRequest(requested); RequireAdministrator();
                     DualJournalDocument loaded = document ?? journal.Load();
-                    if (loaded == null) { pending = false; state = "Idle"; return Result(true, "没有待恢复日志。"); }
+                    if (loaded == null) return NoJournal();
                     ValidateJournal(loaded, requested);
+                    if (document == null) lastPersistedJournalFingerprint = DualJournalFingerprint.Compute(loaded);
                     document = loaded; request = CloneRequest(requested);
-                    lastPersistedJournalFingerprint = DualJournalFingerprint.Compute(loaded);
                     generation = Math.Max(generation, document.Generation);
                     DualOperationResult risk = CheckRestoreRisk(allowDefaultRouteChange);
                     if (risk != null) return risk;
@@ -638,6 +720,7 @@ namespace FastLinkDirectTool.Modes
                     // happen inside this explicit operation, under the runtime lock.
                     DualReconciliationReport second = ReviewStaleSessionCore(out secondDocument);
                     if (!second.CanArchive || first.JournalFingerprint != second.JournalFingerprint ||
+                        first.JournalBytesSha256 != second.JournalBytesSha256 ||
                         DualJournalFingerprint.Serializer().Serialize(first.Entries) != DualJournalFingerprint.Serializer().Serialize(second.Entries))
                         throw new InvalidOperationException("两次核对之间资源或事务发生变化，保留原记录。");
                     IDualJournalArchive archive = journal as IDualJournalArchive;
@@ -692,7 +775,7 @@ namespace FastLinkDirectTool.Modes
             }
             var report = new DualReconciliationReport { HasJournal = true, CanArchive = true,
                 Owner = loaded.Owner, Scope = loaded.Scope, Generation = loaded.Generation,
-                ReviewedUtc = utcNow(), JournalFingerprint = fingerprint };
+                ReviewedUtc = utcNow(), JournalFingerprint = fingerprint, JournalBytesSha256 = loaded.LoadedBytesSha256 };
             // Inspect even entries marked Restored; a stale flag is not evidence
             // that its old network resource is absent now.
             foreach (DualJournalEntry entry in loaded.Entries)
@@ -717,7 +800,8 @@ namespace FastLinkDirectTool.Modes
                 report.Entries.Add(item);
             }
             DualJournalDocument reread = journal.Load();
-            if (reread == null || DualJournalFingerprint.Compute(reread) != fingerprint)
+            if (reread == null || DualJournalFingerprint.Compute(reread) != fingerprint ||
+                reread.LoadedBytesSha256 != loaded.LoadedBytesSha256)
                 throw new InvalidOperationException("核对期间事务记录改变，保留记录。");
             if (!(journal is IDualJournalArchive))
             { report.CanArchive = false; report.Message = "存储不支持保留证据的安全归档。"; }
@@ -773,7 +857,7 @@ namespace FastLinkDirectTool.Modes
                 Message = "恢复原网络优先级可能让公司接口接管外网；本次未改动会话。请先断开公司接口，或明确确认本次恢复出口。" };
         }
 
-        private void ArmCore(ModeRequest requested)
+        private void ArmCore(ModeRequest requested, bool deferPaths = false)
         {
             RequireAdministrator(); ValidateRequest(requested);
             if (document != null && !SameRequest(requested)) throw new InvalidOperationException("已有会话请求不同，必须先清理。");
@@ -809,7 +893,7 @@ namespace FastLinkDirectTool.Modes
             WriteOwned(Metric(internet.Id), InternetMetricValue, false);
             AdapterSnapshot corporate = Find(snapshot, request.CorporateAdapterId);
             if (corporate != null) WriteOwned(Metric(corporate.Id), CorporateMetricValue, false);
-            if (companyConnected)
+            if (companyConnected && !deferPaths)
             {
                 SavePhase("PreparingCorporatePaths");
                 EnsureDnsRoutes(snapshot);
@@ -823,7 +907,7 @@ namespace FastLinkDirectTool.Modes
 
         // Diagnostic hook: set by the probe so a refused answer reports which
         // check rejected it. Null in production, where it is never inspected.
-        internal static Action<string> RouteAnswersDiagnostic;
+        internal static Action<string> RouteAnswersDiagnostic { get; set; }
 
         private void RouteDiag(string message)
         {
@@ -859,7 +943,7 @@ namespace FastLinkDirectTool.Modes
                     {
                         uint value; string canonical;
                         if (!PlanningValidation.TrySafeIpv4(raw, out value, out canonical) ||
-                            PlanningValidation.AddressConflict(activeSnapshot, corporate, internet, target, value) != null) { RouteDiag("reject:unsafe-or-conflict " + raw); return false; }
+                            PlanningValidation.AddressConflict(activeSnapshot, corporate, internet, target, value) != null) { RouteDiag("reject:unsafe-or-conflict"); return false; }
                         RuleTarget known;
                         if (confirmedAddressTargets.TryGetValue(value, out known))
                         {
@@ -927,7 +1011,7 @@ namespace FastLinkDirectTool.Modes
                 }
                 catch (Exception error)
                 {
-                    RouteDiag("exception stage=" + stage + " " + error.GetType().Name + ": " + error.Message);
+                    RouteDiag("exception stage=" + stage + " " + error.GetType().Name);
                     if (!DeferReadFailure(error, stage, entriesBefore, mutationBefore, readOperation, route: verifyingRoute)) FailAndRollback(error, stage);
                     return false;
                 }
@@ -983,7 +1067,7 @@ namespace FastLinkDirectTool.Modes
             if (!corporatePlan.IsValid) return false;
             AdapterSnapshot corporate = Find(snapshot, request.CorporateAdapterId);
             if (corporate == null) return false;
-            List<DualRouteSpec> specs = new List<DualRouteSpec>();
+            List<DualResource> resources = new List<DualResource>();
             HashSet<uint> addresses = new HashSet<uint>();
             foreach (ModeRule rule in request.Rules)
             {
@@ -998,52 +1082,69 @@ namespace FastLinkDirectTool.Modes
                 // A duplicate /32 would make the batch ambiguous; the per-route
                 // path resolves that by reusing the journal entry.
                 if (!addresses.Add(value)) return false;
-                specs.Add(new DualRouteSpec { InterfaceId = adapter.Id, Destination = canonical + "/32", NextHop = adapter.Gateway, Metric = 1 });
+                resources.Add(Route(adapter, canonical + "/32"));
             }
             foreach (string raw in corporatePlan.Routes)
             {
                 uint first, last; string cidr;
                 if (!PlanningValidation.TryCidr(raw, out first, out last, out cidr)) return false;
-                specs.Add(new DualRouteSpec { InterfaceId = corporate.Id, Destination = cidr, NextHop = corporate.Gateway, Metric = 1 });
+                resources.Add(Route(corporate, cidr));
             }
-            foreach (DualRouteSpec spec in specs)
+            if (resources.Count == 0) return true;
+            if (resources.Count != resources.Select(r => r.Destination).Distinct().Count()) return false;
+            var specs = resources.Select(r => new DualRouteSpec {
+                InterfaceId = r.InterfaceId, Destination = r.Destination, NextHop = r.NextHop, Metric = 1
+            }).ToList();
+            if (resources.All(r => confirmedRoutes.ContainsKey(ResourceKey(r))))
             {
-                DualResource resource = new DualResource { Kind = DualResourceKind.Route4, InterfaceId = spec.InterfaceId, Destination = spec.Destination, NextHop = spec.NextHop };
-                // Already journaled (resume) or explicitly claimed: let the
-                // slower path re-verify it rather than double-claim here.
-                if (document.Entries.Any(delegate(DualJournalEntry e) { return !e.Restored && ResourceKey(e.Resource) == ResourceKey(resource); })) return false;
+                batch.VerifyRouteBatch(specs);
+                foreach (DualResource r in resources) RecordConfirmedRoute(r);
+                return true;
             }
-            if (document.Entries.Count + borrowedResources.Count + specs.Count > MaximumResources) return false;
-            foreach (DualRouteSpec spec in specs)
-            {
-                document.Entries.Add(new DualJournalEntry
-                {
-                    Resource = new DualResource { Kind = DualResourceKind.Route4, InterfaceId = spec.InterfaceId, Destination = spec.Destination, NextHop = spec.NextHop },
-                    Before = null, After = "metric=" + spec.Metric.ToString(CultureInfo.InvariantCulture)
-                });
-            }
+            if (resources.Any(r => document.Entries.Any(e => !e.Restored && e.Resource.Destination == r.Destination)
+                    || borrowedResources.Contains(ResourceKey(r)))) return false;
+            if (document.Entries.Count + borrowedResources.Count + resources.Count > MaximumResources) return false;
+
+            // Keep the new entries provisional until the whole receipt is verified.
+            // An interrupted write is never proof of ownership, even on exact match.
+            List<DualJournalEntry> additions = resources.Select(r => new DualJournalEntry {
+                Resource = r, Before = null, After = "metric=1"
+            }).ToList();
+            document.Entries.AddRange(additions);
             PersistJournal(document);
             ++mutationVersion;
-            batch.WriteRouteBatch(specs);
-            foreach (DualRouteSpec spec in specs)
+            IDictionary<string, bool> created;
+            try { created = batch.WriteRouteBatch(specs); }
+            catch (DualNoWriteConflictException)
             {
-                DualResource resource = new DualResource { Kind = DualResourceKind.Route4, InterfaceId = spec.InterfaceId, Destination = spec.Destination, NextHop = spec.NextHop };
-                DualJournalEntry entry = document.Entries.First(delegate(DualJournalEntry e) { return !e.Restored && ResourceKey(e.Resource) == ResourceKey(resource); });
-                entry.Applied = true;
-                RecordConfirmedRoute(resource);
+                WithdrawUnwritten(additions);
+                throw;
             }
-            // Borrowed routes belong to someone else; never claim or delete them.
-            foreach (string key in document.Entries.Select(delegate(DualJournalEntry e) { return ResourceKey(e.Resource); }).ToList())
+            if (created == null || created.Count != additions.Count || resources.Any(r => !created.ContainsKey(r.Destination)))
+                throw new InvalidOperationException("路由回执不完整，未认领该批路由。");
+            foreach (DualJournalEntry entry in additions)
             {
-                if (platform is DualNetworkWindowsPlatform && ((DualNetworkWindowsPlatform)platform).BorrowedRoutes.Contains(key))
+                if (created[entry.Resource.Destination]) entry.Applied = true;
+                else
                 {
-                    borrowedResources.Add(key);
-                    DualJournalEntry entry = document.Entries.First(delegate(DualJournalEntry e) { return ResourceKey(e.Resource) == key; });
+                    borrowedResources.Add(ResourceKey(entry.Resource));
                     document.Entries.Remove(entry);
                 }
+                RecordConfirmedRoute(entry.Resource);
             }
             PersistJournal(document);
             return true;
+        }
+
+        private void WithdrawUnwritten(IList<DualJournalEntry> provisional)
+        {
+            // An external edit to the ledger takes precedence over our receipt.
+            // Remove only the exact provisional objects from this call.
+            VerifyCurrentJournal();
+            if (provisional.Any(e => e.Applied || e.Restored || !document.Entries.Contains(e)))
+                throw new InvalidOperationException("临时记录的归属或状态发生变化，保留原日志。");
+            foreach (var entry in provisional) document.Entries.Remove(entry);
+            PersistJournal(document);
         }
 
         private void WriteOwned(DualResource resource, string after, bool shareExisting)
@@ -1069,14 +1170,26 @@ namespace FastLinkDirectTool.Modes
                 RecordConfirmedRoute(resource);
                 return;
             }
+            // Arm may have borrowed a DNS /32 from another component. A
+            // subsequent Start must not recreate it after an external removal.
+            string key = ResourceKey(resource);
+            if (borrowedResources.Contains(key))
+            {
+                if (before != after)
+                    throw new InvalidOperationException("借用路由已被删除或修改，分流已暂停，未重建或覆盖。");
+                RecordConfirmedRoute(resource);
+                return;
+            }
             if (shareExisting && before != null)
             {
                 if (before != after) throw new InvalidOperationException("已存在路由不符合预期元组或跃点，拒绝借用或覆盖。");
-                if (!borrowedResources.Contains(ResourceKey(resource)) && document.Entries.Count + borrowedResources.Count >= MaximumResources)
+                // A matching gateway route is no more proof of ownership than
+                // an on-link route. Borrow both without creating a delete record.
+                if (document.Entries.Count + borrowedResources.Count >= MaximumResources)
                     throw new InvalidOperationException("达到会话资源上限。");
-                borrowedResources.Add(ResourceKey(resource));
+                borrowedResources.Add(key);
                 RecordConfirmedRoute(resource);
-                return; // Do not claim or delete shared routes.
+                return;
             }
             if (resource.Kind == DualResourceKind.Nrpt && before != null) throw new InvalidOperationException("该 DNS 命名空间已有规则，不自动接管。");
             if (ResourceValuesEqual(resource, before, after)) return;
@@ -1085,9 +1198,18 @@ namespace FastLinkDirectTool.Modes
             DualJournalEntry write = new DualJournalEntry { Resource = resource, Before = before, After = after };
             document.Entries.Add(write);
             PersistJournal(document); // Persist before ANY network mutation.
-            if (!ResourceValuesEqual(resource, platform.Read(resource), before)) throw new InvalidOperationException("资源在写入前发生外部变化。");
+            if (!ResourceValuesEqual(resource, platform.Read(resource), before))
+            {
+                WithdrawUnwritten(new[] { write });
+                throw new InvalidOperationException("资源在写入前发生外部变化，未写入。");
+            }
             ++mutationVersion;
-            platform.Write(resource, after);
+            bool tookIt = platform.TryWriteOwnership(resource, after, before == null);
+            if (!tookIt)
+            {
+                WithdrawUnwritten(new[] { write });
+                throw new InvalidOperationException("目标资源已被外部更改或占用，未写入，已停止本次分流。");
+            }
             // Applied means the platform positively confirmed THIS write, not
             // merely that the same value appeared. A concurrent external route
             // with the desired value must never become ours after a failed write.
@@ -1135,6 +1257,20 @@ namespace FastLinkDirectTool.Modes
 
         private void CleanupCore(bool retainInternetPriority = false, bool allowDefaultRouteChange = false)
         {
+            string previous = explicitRecoveryJournalFingerprint;
+            if (previous == null) explicitRecoveryJournalFingerprint = lastPersistedJournalFingerprint;
+            try
+            {
+                if (explicitRecoveryJournalFingerprint == null)
+                    throw new InvalidOperationException("尚无已确认的持久记录，保留现状。");
+                VerifyRecoveryJournalFingerprint();
+                CleanupVerifiedSession(retainInternetPriority, allowDefaultRouteChange);
+            }
+            finally { if (previous == null) explicitRecoveryJournalFingerprint = null; }
+        }
+
+        private void CleanupVerifiedSession(bool retainInternetPriority, bool allowDefaultRouteChange)
+        {
             RequireAdministrator();
             active = false; dnsStartupCommitted = false; ++generation;
             // This lock has drained in-flight route callbacks. Pause may drain
@@ -1152,6 +1288,7 @@ namespace FastLinkDirectTool.Modes
             dns.Stop();
             if (dns.IsRunning) throw new InvalidOperationException("DNS 服务尚未确认停止。");
             RestoreKind(DualResourceKind.Route4);
+            if (platform is IDualBatchCleanupPlatform) VerifyRestoredDependencies(DualResourceKind.Route4);
             if (retainInternetPriority)
             {
                 // Only already-owned, readback-confirmed settings remain. No
@@ -1166,6 +1303,7 @@ namespace FastLinkDirectTool.Modes
             }
             RestoreKind(DualResourceKind.Metric4, allowDefaultRouteChange);
             SavePhase("Restored");
+            VerifyRecoveryJournalFingerprint();
             journal.Delete();
             document = null; request = null; activeSnapshot = null;
             confirmedAddressTargets.Clear(); addressVerifiedAt.Clear(); addressRoutes.Clear(); confirmedRoutes.Clear(); routeVerifiedAt.Clear(); borrowedResources.Clear();
@@ -1174,8 +1312,45 @@ namespace FastLinkDirectTool.Modes
             pendingPersistenceFailed = false;
         }
 
+        private bool TryCleanupBatch(DualResourceKind kind, bool verifyOnly)
+        {
+            IDualBatchCleanupPlatform batch = platform as IDualBatchCleanupPlatform;
+            if (batch == null || kind == DualResourceKind.Metric4) return false;
+            List<DualJournalEntry> entries = document.Entries
+                .Where(e => e.Resource.Kind == kind && (verifyOnly || !e.Restored)).Reverse().ToList();
+            if (entries.Any(e => e.Resource.Owner != document.Owner || e.Before != null || (verifyOnly && !e.Restored)))
+                throw new InvalidOperationException("无法核实依赖归属或清理状态，保留资源和记录。");
+            // Bound each command and persist its confirmed progress. Rechecking the
+            // complete set includes batches marked restored before an interruption.
+            int size = verifyOnly ? 96 : 16;
+            for (int i = 0; i < entries.Count; i += size)
+            {
+                List<DualJournalEntry> part = entries.GetRange(i, Math.Min(size, entries.Count - i));
+                VerifyRecoveryJournalFingerprint();
+                batch.CleanupBatch(part, document.Owner, verifyOnly);
+                VerifyRecoveryJournalFingerprint();
+                if (!verifyOnly)
+                {
+                    foreach (DualJournalEntry entry in part) entry.Restored = true;
+                    PersistJournal(document);
+                }
+            }
+            return true;
+        }
+
         private void RestoreKind(DualResourceKind kind, bool allowDefaultRouteChange = false)
         {
+            if (document.Entries.Any(e => e.Resource.Kind == kind && e.Resource.Owner != document.Owner))
+                throw new InvalidOperationException("恢复日志资源归属不明确，已保留原资源。");
+            if (TryCleanupBatch(kind, false)) return;
+            // Persisting the whole journal once per entry is quadratic: stopping a
+            // session with 79 NRPT rules rewrote 123 entries 79 times and drove the
+            // worker into a 318-command minute right before it failed. Batch the
+            // writes instead. The write-ahead guarantee is preserved - an entry is
+            // only marked Restored after its resource was verified - and a crash
+            // loses at most one batch, which the next run re-verifies and redoes.
+            const int PersistEvery = 16;
+            int pendingWrites = 0;
             foreach (DualJournalEntry entry in document.Entries.Where(delegate(DualJournalEntry e) { return !e.Restored && e.Resource.Kind == kind; }).Reverse().ToList())
             {
                 VerifyRecoveryJournalFingerprint();
@@ -1201,8 +1376,10 @@ namespace FastLinkDirectTool.Modes
                     if (!ResourceValuesEqual(entry.Resource, ReadCleanupResource(entry.Resource), entry.Before)) throw new InvalidOperationException("恢复后的资源未通过读回核验。");
                 }
                 entry.Restored = true;
-                PersistJournal(document);
+                if (++pendingWrites >= PersistEvery) { PersistJournal(document); pendingWrites = 0; }
             }
+            // Flush the tail so the final Restored flags are on disk before returning.
+            if (pendingWrites > 0) PersistJournal(document);
         }
 
         private DualOperationResult FailAndRollback(Exception error, string stage = "operation")
@@ -1231,7 +1408,7 @@ namespace FastLinkDirectTool.Modes
                 // and verifies protection only after dependency cleanup.
                 CleanupCore(keepPriority);
                 return Result(false, error.Message + (keepPriority ?
-                    " 分流已停止并清理；仅保留已核验的外网优先设置，等待手动处理，不自动重试。" : " 已核验回滚本次变更。"));
+                    " 分流已停止并清理；仅保留已核验的接口优先级，实际外网待复核，等待手动处理，不自动重试。" : " 已核验回滚本次变更。"));
             }
             catch (Exception cleanup) { MarkPending(); return Result(false, error.Message + " 清理待重试：" + cleanup.Message); }
             finally { if (installFailureGuard) explicitRecoveryJournalFingerprint = previousGuard; }
@@ -1241,14 +1418,14 @@ namespace FastLinkDirectTool.Modes
         {
             foreach (DualJournalEntry entry in document.Entries.Where(e => !e.Restored && e.Resource.Kind == DualResourceKind.Metric4))
                 if (!entry.Applied || !ResourceValuesEqual(entry.Resource, platform.Read(entry.Resource), entry.After))
-                    throw new InvalidOperationException("外网优先设置归属或读回不明确，保留记录，未恢复或覆盖任何接口优先级。");
+                    throw new InvalidOperationException("接口优先级设置归属或读回不明确，保留记录，未恢复或覆盖任何接口优先级。");
             if (platform.Read(Metric(request.InternetAdapterId)) != InternetMetricValue ||
                 platform.Read(Metric(request.CorporateAdapterId)) != CorporateMetricValue)
-                throw new InvalidOperationException("外网优先设置尚未完整建立，保留记录供手动处理，不宣称外网已保护。");
+                throw new InvalidOperationException("接口优先级设置尚未完整建立，保留记录供手动处理，不宣称外网已保护。");
             NetworkSnapshot snapshot = platform.Capture();
             AdapterSnapshot corporate = Find(snapshot, request.CorporateAdapterId), internet = Find(snapshot, request.InternetAdapterId);
             if (corporate == null || internet == null || !corporate.IsUp || !internet.IsUp ||
-                !corporate.IsPhysical || !internet.IsPhysical || (!snapshot.DefaultExitVerified && !snapshot.ExternalDefaultPreferred) ||
+                !corporate.IsPhysical || !internet.IsPhysical || !NetworkModePlanner.IsExpectedDefault(request, snapshot) ||
                 snapshot.SystemProxyActive || snapshot.OtherDnsPolicyPresent ||
                 // Same rule as the planner: a VPN that only installs precise host
                 // routes coexists with the split, because it does not steer the
@@ -1268,12 +1445,15 @@ namespace FastLinkDirectTool.Modes
             // Persistence failure is secondary: retain the original failure and
             // all dependencies, and never treat an unsaved pause as recoverable.
             if (document == null) return;
+            pendingPersistenceStage = "journal_read";
             try
             {
                 DualJournalDocument stored = journal.Load();
+                pendingPersistenceStage = "journal_changed";
                 if (stored == null || stored.Scope != document.Scope || stored.Owner != document.Owner ||
                     (lastPersistedJournalFingerprint != null && DualJournalFingerprint.Compute(stored) != lastPersistedJournalFingerprint))
                     throw new InvalidOperationException("恢复日志所有权已变化。");
+                pendingPersistenceStage = "journal_save";
                 document.Generation = generation;
                 SavePhase("RecoveryRequired");
                 pendingPersistenceFailed = false;
@@ -1358,11 +1538,11 @@ namespace FastLinkDirectTool.Modes
             string message = failure == null ? "当前会话已暂停并保留待处理记录。" :
                 failure.Message + " [" + failure.Stage + "/" + failure.Code + "]";
             if (state == "RecoveryRequired")
-                return Result(false, message + " 模式三可点“开始分流”核对旧记录；仅剩有线外网优先设置且通过核验时才能继续。");
+                return Result(false, message + " 模式三可点“开始分流”核对旧记录；仅剩原接口优先级设置且通过核验时才能继续。");
             message += state == "PreparedInvalidated" ? " 准备状态已撤销；原恢复记录、路由及当前接口优先级均保留，未自动清理或覆盖，请手动核查。" :
                 state == "InternetProtected" && request != null && request.Mode == WorkMode.WifiCorporateWiredInternet ?
-                    " 已保留有线外网优先级；准入完成且已断开 VPN 后，可点“开始分流”重新核验并继续。" :
-                state == "InternetProtected" ? " DNS/业务路由已清理，仅保留外网优先设置，等待手动处理。" : " 依赖清理尚未全部核验，未自动重试。";
+                    " 仅保留接口优先级，实际外网待复核。准入完成后，可点“开始分流”重新核验并继续。" :
+                state == "InternetProtected" ? " DNS/业务路由已清理，仅保留接口优先级设置，等待手动处理。" : " 依赖清理尚未全部核验，未自动重试。";
             return Result(false, message);
         }
 
@@ -1548,13 +1728,15 @@ namespace FastLinkDirectTool.Modes
             VerifyRecoveryJournalFingerprint();
             journal.Save(value);
             lastPersistedJournalFingerprint = DualJournalFingerprint.Compute(value);
-            if (explicitRecoveryJournalFingerprint != null) explicitRecoveryJournalFingerprint = DualJournalFingerprint.Compute(value);
+            if (explicitRecoveryJournalFingerprint != null) explicitRecoveryJournalFingerprint = lastPersistedJournalFingerprint;
         }
         private void SavePhase(string phase) { document.Phase = phase; PersistJournal(document); }
         private void RequireAdministrator() { if (!platform.IsAdministrator) throw new InvalidOperationException("需要管理员权限；未尝试提升权限或修改系统。"); }
         private DualOperationResult Result(bool success, string message)
         { return new DualOperationResult { Success = success, Pending = pending, State = state, Message = message +
-            (pendingPersistenceFailed ? " 暂停状态写盘失败；磁盘旧状态不代表仍在运行，已禁止自动恢复，原始故障仍保留。" : "") }; }
+            (pendingPersistenceFailed ? (pendingPersistenceStage == "journal_read" ? " 无法读取暂停前日志" :
+                pendingPersistenceStage == "journal_changed" ? " 暂停前日志缺失或已变更" : " 暂停状态写盘失败") +
+                " [" + pendingPersistenceStage + "]。磁盘旧状态不能证明仍在运行，已禁止自动恢复，原始故障仍保留。" : "") }; }
         private string Scope(ModeRequest value)
         { return platform.ScopeIdentity + "|" + value.Mode + "|" + value.CorporateAdapterId.ToLowerInvariant() + "|" + value.InternetAdapterId.ToLowerInvariant(); }
         private bool SameRequest(ModeRequest value)

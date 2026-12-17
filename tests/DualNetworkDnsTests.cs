@@ -524,10 +524,24 @@ namespace FastLinkDirectTool.Tests
             {
                 foreach (ushort type in new ushort[] { 33, 16, 5, 255, 2 }) { Harness h = new Harness(); Rejected(h, Query(CompanyHost, type), 5); Require(h.Transport.Calls.Count == 0, "Unsupported type forwarded."); }
             });
+            test("mode three refuses DNS admission on a wired or ambiguous default", delegate
+            {
+                ModeRequest request = RequestFixture(); request.Mode = WorkMode.WifiCorporateWiredInternet;
+                NetworkSnapshot snapshot = SnapshotFixture();
+                snapshot.Adapters[0].Kind = LinkKind.Wifi; snapshot.Adapters[1].Kind = LinkKind.Ethernet;
+                foreach (bool corporate in new[] { false, true })
+                {
+                    snapshot.DefaultExitVerified = corporate; bool rejected = false;
+                    try { DualDnsSession.Create(request, snapshot, 1, delegate { return true; }); }
+                    catch (InvalidOperationException) { rejected = true; }
+                    Require(rejected, "Wired default allowed DNS admission.");
+                }
+            });
             test("mode three external IPv6 preserves A-only policy and snapshot evidence", delegate
             {
                 Harness h = new Harness(); h.Request.Mode = WorkMode.WifiCorporateWiredInternet;
                 h.Snapshot.Adapters[0].Kind = LinkKind.Wifi; h.Snapshot.Adapters[1].Kind = LinkKind.Ethernet;
+                h.Snapshot.DefaultExitVerified = true; h.Snapshot.ExternalDefaultPreferred = false;
                 h.Snapshot.Adapters[1].HasIpv6Default = true; h.Snapshot.Adapters[1].Ipv6RouteSignature = "::/0|fe80::1|256|25"; h.Rebuild();
                 Require(h.Session.Snapshot.Adapters[1].Ipv6RouteSignature == h.Snapshot.Adapters[1].Ipv6RouteSignature, "IPv6 evidence lost in DNS snapshot");
                 foreach (ushort type in new ushort[] { 28, 64, 65 }) foreach (string host in new[] { CompanyHost, "public.example.test" })
@@ -669,6 +683,20 @@ namespace FastLinkDirectTool.Tests
                     Record r = A(CompanyHost, "10.20.30.40"); r.CompressedOwner = true; byte[] answer = Answer(q, new[] { r });
                     answer[q.Length] = (byte)(0xC0 | (q.Length >> 8)); answer[q.Length + 1] = (byte)q.Length; return answer;
                 }; Rejected(h, Query());
+            });
+            test("DNS counters distinguish routed responses and failures without logging payload", delegate
+            {
+                var before = new Dictionary<string, object>(); var after = new Dictionary<string, object>();
+                DualDnsCounters.AddTo(before);
+                Harness h = new Harness();
+                h.Handle(Query());
+                h.Active = false;
+                h.Handle(Query());
+                DualDnsCounters.AddTo(after);
+                Require((long)after["dns_handled"] - (long)before["dns_handled"] == 2, "Wrong query count");
+                Require((long)after["dns_errors"] - (long)before["dns_errors"] == 1, "Wrong failure count");
+                Require((long)after["dns_routed_corporate"] - (long)before["dns_routed_corporate"] == 1, "Wrong route count");
+                Require(after.Count == 6 && after.Values.All(v => v is long), "DNS data leaked");
             });
             test("CNAME rdata trailing bytes invalidate whole packet", delegate
             {

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -286,7 +286,8 @@ namespace FastLinkDirectTool.Modes
                 Adapters = new List<AdapterSnapshot> { corp, outside }, StableSeconds = scenario.SelectedIndex == 7 ? 3 : 15,
                 CorporateAdmissionVerified = scenario.SelectedIndex != 3,
                 DualConnectionAllowed = true, InternetReachabilityVerified = true,
-                ExternalDefaultPreferred = scenario.SelectedIndex != 8,
+                DefaultExitVerified = reverse && scenario.SelectedIndex != 8,
+                ExternalDefaultPreferred = !reverse && scenario.SelectedIndex != 8,
                 SystemProxyActive = scenario.SelectedIndex == 4,
                 CleanupPending = scenario.SelectedIndex == 9,
                 Ipv6SafetyVerified = false
@@ -312,6 +313,8 @@ namespace FastLinkDirectTool.Modes
         {
             switch (kind)
             {
+                case "CorporateDefaultExit": return "未命中规则的流量走公司口";
+                case "InternetDnsHostRoute": return "外网 DNS 经外网口访问";
                 case "ProtectInternetDefault": return "保护互联网默认出口";
                 case "InternetDnsFallback": return "普通域名使用外网 DNS";
                 case "CorporateDnsHostRoute": return "公司 DNS 经公司口访问";

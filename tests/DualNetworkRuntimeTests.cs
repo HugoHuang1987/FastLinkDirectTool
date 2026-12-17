@@ -59,7 +59,7 @@ namespace FastLinkDirectTool.Tests
             public void Delete() { file.Delete(); mirror.Delete(); }
         }
 
-        private sealed class FakePlatform : IDualNetworkPlatform, IDualCleanupReadPlatform
+        private class FakePlatform : IDualNetworkPlatform, IDualCleanupReadPlatform
         {
             internal readonly Dictionary<string, string> Values = new Dictionary<string, string>();
             internal readonly List<string> Calls = new List<string>();
@@ -76,6 +76,8 @@ namespace FastLinkDirectTool.Tests
             internal Action BeforeRemove;
             internal bool LeaveRemovedResource;
             internal string ConflictingDestination;
+            internal readonly HashSet<string> ConflictingRoutes = new HashSet<string>(StringComparer.Ordinal);
+            internal int Skipped;
             internal bool FailCleanupRead;
             internal int CleanupReads;
             internal Func<NetworkSnapshot> CaptureOverride;
@@ -101,15 +103,23 @@ namespace FastLinkDirectTool.Tests
             }
             public void Write(DualResource r, string value)
             {
+                if (!TryWriteOwnership(r, value, true)) throw new Exception("fixture destination owned elsewhere");
+            }
+            // A destination listed in ConflictingRoutes is owned by another
+            // interface. Reject the split rather than claim that destination.
+            public bool TryWriteOwnership(DualResource r, string value, bool absentBefore)
+            {
                 Assert(Journal.Stored != null && Journal.Stored.Entries.Any(delegate(DualJournalEntry e)
                     { return Key(e.Resource) == Key(r) && (e.After == value || e.Before == value); }), "Network write without saved journal.");
                 Calls.Add("write:" + r.Kind); Writes++;
+                if (ConflictingRoutes.Contains(r.Destination ?? "")) { Skipped++; return false; }
                 if (BeforeWrite != null) BeforeWrite();
                 if (ConcurrentSameValueKind == r.Kind) { ConcurrentSameValueKind = null; Values[Key(r)] = value; throw new Exception("fixture external same-value race"); }
                 if (FailWriteKind == r.Kind) { FailWriteKind = null; throw new Exception("fixture write"); }
                 if (ChangeDuringNextWrite) { ChangeDuringNextWrite = false; Values[Key(r)] = "external-edit"; throw new Exception("fixture concurrent edit"); }
-                if (CorruptWriteKind == r.Kind) { CorruptWriteKind = null; Values[Key(r)] = "external-readback"; return; }
+                if (CorruptWriteKind == r.Kind) { CorruptWriteKind = null; Values[Key(r)] = "external-readback"; return true; }
                 Values[Key(r)] = RecomputeAutomatic && value.StartsWith("automatic=1;", StringComparison.Ordinal) ? "automatic=1;metric=77" : value;
+                return true;
             }
             public void Remove(DualResource r)
             {
@@ -120,6 +130,89 @@ namespace FastLinkDirectTool.Tests
                 if (LeaveRemovedResource) return;
                 Values.Remove(Key(r));
             }
+        }
+
+        private sealed class BatchPlatform : FakePlatform, IDualBatchRoutePlatform, IDualBatchNrptPlatform,
+            IDualBatchCleanupPlatform, IDualOrphanInspectionPlatform
+        {
+            internal bool PartialRoute, PartialNrpt, Reappear, RejectRoutes, RejectNrpt, ChangeJournal;
+            internal string ForeignKey;
+            internal int RouteBatches, RouteVerifications, Orphans;
+            internal readonly List<DualRouteSpec> Specs = new List<DualRouteSpec>();
+            public int CountUntrackedNrpt() { return Orphans; }
+            public IDictionary<string, bool> WriteRouteBatch(IList<DualRouteSpec> routes)
+            {
+                ++RouteBatches;
+                Specs.AddRange(routes);
+                if (RejectRoutes)
+                {
+                    var pending = Journal.Stored.Entries.Single(e => e.Resource.Destination == routes[0].Destination);
+                    ForeignKey = Key(pending.Resource);
+                    Values[ForeignKey] = "metric=37";
+                    if (ChangeJournal) Journal.Stored.Generation++;
+                    throw new DualNoWriteConflictException("fixture route preflight");
+                }
+                var result = new Dictionary<string, bool>();
+                foreach (var spec in routes)
+                {
+                    var e = Journal.Stored.Entries.Single(x => x.Resource.Destination == spec.Destination);
+                    Assert(e.Resource.Owner == Journal.Stored.Owner && !e.Applied && e.Resource.NextHop == spec.NextHop,
+                        "provisional batch ownership mismatch");
+                    string key = Key(e.Resource);
+                    result[spec.Destination] = !Values.ContainsKey(key);
+                    Values[key] = e.After;
+                }
+                if (PartialRoute) result.Remove(routes[0].Destination);
+                return result;
+            }
+            public void VerifyRouteBatch(IList<DualRouteSpec> routes)
+            {
+                ++RouteVerifications;
+                foreach (var spec in routes)
+                    Assert(Read(new DualResource { Kind = DualResourceKind.Route4, Destination = spec.Destination,
+                        InterfaceId = spec.InterfaceId, NextHop = spec.NextHop }) == "metric=1", "route changed");
+            }
+            public void WriteNrptBatch(IList<string> spaces, string owner)
+            {
+                foreach (string ns in spaces)
+                {
+                    var e = Journal.Stored.Entries.Single(x => x.Resource.Namespace == ns);
+                    Assert(owner == Journal.Stored.Owner && e.Resource.Owner == owner && !e.Applied, "missing DNS write-ahead record");
+                    if (RejectNrpt)
+                    {
+                        ForeignKey = Key(e.Resource);
+                        Values[ForeignKey] = "server=192.0.2.53;owner=foreign";
+                        throw new DualNoWriteConflictException("fixture DNS preflight");
+                    }
+                    Values[Key(e.Resource)] = e.After;
+                    if (PartialNrpt) throw new TimeoutException("fixture partial DNS batch");
+                }
+            }
+            public void CleanupBatch(IList<DualJournalEntry> entries, string owner, bool verifyOnly)
+            {
+                foreach (var e in entries)
+                {
+                    if (Reappear && verifyOnly && e.Resource.Kind == DualResourceKind.Nrpt)
+                        Values[Key(e.Resource)] = e.After;
+                    string current = Read(e.Resource);
+                    if (current == null) continue;
+                    if (verifyOnly || current != e.After || e.Resource.Owner != owner ||
+                        (!e.Applied && e.Resource.Kind != DualResourceKind.Nrpt)) throw new Exception("fixture uncertain ownership");
+                    Remove(e.Resource);
+                }
+            }
+        }
+
+        private static Fixture BatchFixture(out BatchPlatform platform)
+        {
+            Fixture f = new Fixture();
+            platform = new BatchPlatform { Snapshot = f.Platform.Snapshot, Journal = f.Journal };
+            foreach (var pair in f.Platform.Values) platform.Values.Add(pair.Key, pair.Value);
+            f.Platform = platform; f.Dns.Calls = platform.Calls;
+            f.Runtime = new DualNetworkRuntime(platform, f.Journal, f.Dns, delegate { return f.Now; });
+            f.Request.Rules.Add(new ModeRule { Pattern = "192.0.2.81", Target = RuleTarget.Corporate });
+            f.Request.CorporateCidrs.Add("10.0.0.0/8");
+            return f;
         }
 
         private sealed class FakeDns : IDualDnsService
@@ -205,7 +298,7 @@ namespace FastLinkDirectTool.Tests
         private static Fixture ModeThreeCleanupFixture()
         {
             Fixture f = new Fixture();
-            f.Request.Mode = WorkMode.WifiCorporateWiredInternet;
+            f.Request.Mode = WorkMode.WifiCorporateWiredInternet; f.Platform.Snapshot.DefaultExitVerified = true; f.Platform.Snapshot.ExternalDefaultPreferred = false;
             f.Platform.Snapshot.Adapters[0].Kind = LinkKind.Wifi;
             f.Platform.Snapshot.Adapters[1].Kind = LinkKind.Ethernet;
             f.Start(); f.Platform.Calls.Clear();
@@ -269,7 +362,7 @@ namespace FastLinkDirectTool.Tests
         private static Fixture ProtectedModeThree()
         {
             Fixture f = new Fixture();
-            f.Request.Mode = WorkMode.WifiCorporateWiredInternet;
+            f.Request.Mode = WorkMode.WifiCorporateWiredInternet; f.Platform.Snapshot.DefaultExitVerified = true; f.Platform.Snapshot.ExternalDefaultPreferred = false;
             f.Platform.Snapshot.Adapters[0].Kind = LinkKind.Wifi;
             f.Platform.Snapshot.Adapters[1].Kind = LinkKind.Ethernet;
             f.Start();
@@ -303,10 +396,65 @@ namespace FastLinkDirectTool.Tests
             return f;
         }
 
+        private static void RequireFields(Type type, string fields)
+        {
+            string[] actual = type.GetProperties().Select(p => p.Name).Concat(type.GetFields().Select(f => f.Name)).OrderBy(x => x, StringComparer.Ordinal).ToArray();
+            Assert(actual.SequenceEqual(fields.Split(' ').OrderBy(x => x, StringComparer.Ordinal)), "Fingerprint schema changed: " + type.Name);
+        }
+
+        private static void FingerprintTests()
+        {
+            Test("journal fingerprint is independent of property cache order and GC", delegate
+            {
+                var doc = new DualJournalDocument { Owner = "test", Generation = 1, Scope = "test", Phase = "test" };
+                doc.Entries.Add(new DualJournalEntry { Resource = new DualResource { Kind = DualResourceKind.Route4, Owner = "test" } });
+                string expected = DualJournalFingerprint.Compute(doc);
+                var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.IgnoreCase;
+                for (int i=0; i<3; ++i)
+                {
+                    GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+                    typeof(DualJournalDocument).GetProperty(i == 0 ? "Entries" : "Generation", flags);
+                    typeof(DualJournalEntry).GetProperty(i == 1 ? "Restored" : "Applied");
+                    typeof(DualResource).GetProperty(i == 2 ? "Owner" : "NextHop", flags);
+                    Assert(DualJournalFingerprint.Compute(doc) == expected, "Unchanged journal fingerprint depends on reflection order");
+                    var codec = new JavaScriptSerializer();
+                    var copy = codec.Deserialize<DualJournalDocument>(codec.Serialize(doc));
+                    Assert(DualJournalFingerprint.Compute(copy) == expected, "Fingerprint changed across disk codec");
+                }
+            });
+            Test("whole journal fingerprint distinguishes every value and ordered record", delegate
+            {
+                RequireFields(typeof(DualJournalDocument), "Version Scope Owner Generation Phase Entries");
+                RequireFields(typeof(DualJournalEntry), "Resource Before After Applied Restored");
+                RequireFields(typeof(DualResource), "Kind InterfaceId Destination NextHop Namespace Owner");
+                var original = new DualJournalDocument { Owner = "o", Generation = 3, Scope = "s", Phase = "p" };
+                original.Entries.Add(new DualJournalEntry { Resource = new DualResource { Kind = DualResourceKind.Route4, Owner = "o" } });
+                original.Entries.Add(new DualJournalEntry { Resource = new DualResource { Kind = DualResourceKind.Nrpt } });
+                var codec = new JavaScriptSerializer();
+                string baseline = DualJournalFingerprint.Compute(original);
+                Action<DualJournalDocument>[] changes = {
+                    d => d.Version++, d => d.Scope += "|", d => d.Owner = "O", d => d.Generation++, d => d.Phase = "",
+                    d => d.Entries.Reverse(), d => d.Entries.RemoveAt(0), d => d.Entries[0] = null,
+                    d => d.Entries[0].Resource = null, d => d.Entries[0].Before = "", d => d.Entries[0].After = "a",
+                    d => d.Entries[0].Applied = true, d => d.Entries[0].Restored = true,
+                    d => d.Entries[0].Resource.Kind = DualResourceKind.Metric4, d => d.Entries[0].Resource.Owner = null,
+                    d => d.Entries[0].Resource.InterfaceId = "i", d => d.Entries[0].Resource.Destination = "d",
+                    d => d.Entries[0].Resource.NextHop = "h", d => d.Entries[0].Resource.Namespace = "n"
+                };
+                foreach (var change in changes)
+                {
+                    var copy = codec.Deserialize<DualJournalDocument>(codec.Serialize(original));
+                    change(copy);
+                    Assert(DualJournalFingerprint.Compute(copy) != baseline, "Actual change not detected");
+                }
+            });
+        }
+
         public static int Main()
         {
             try
             {
+                FingerprintTests();
                 Test("paused runtime persists RecoveryRequired instead of Running", delegate
                 {
                     Fixture f = PausedRecoveryFixture(true);
@@ -749,7 +897,7 @@ namespace FastLinkDirectTool.Tests
                     Fixture f = ModeThreeCleanupFixture(); int writes = f.Platform.Writes;
                     DualJournalEntry metric = f.Journal.Stored.Entries.First(e => e.Resource.Kind == DualResourceKind.Metric4);
                     f.Platform.Values[Key(metric.Resource)] = "automatic=0;metric=88";
-                    f.Platform.Snapshot.ExternalDefaultPreferred = false;
+                    f.Platform.Snapshot.DefaultExitVerified = false;
                     Assert(!f.Runtime.ValidateCurrent().Success && f.Runtime.HasPending && !f.Dns.Running, "Metric drift stranded DNS.");
                     Assert(f.Platform.Writes == writes && f.Platform.Values[Key(metric.Resource)] == "automatic=0;metric=88" &&
                         f.Journal.Stored.Entries.First(e => Key(e.Resource) == Key(metric.Resource)).Before == metric.Before &&
@@ -925,6 +1073,191 @@ namespace FastLinkDirectTool.Tests
                     Assert(!DualNetworkRuntime.ResourceValuesEqual(metric, "automatic=0;metric=25", "automatic=1;metric=25"), "Manual mode mistaken as auto.");
                     Assert(!DualNetworkRuntime.ResourceValuesEqual(metric, "automatic=1;metric=0", "automatic=1;metric=77"), "Invalid auto metric accepted.");
                 });
+                Test("mode three audits all 11 borrowed local subnets for two simulated hours without claiming them", delegate
+                {
+                    BatchPlatform p; Fixture f = BatchFixture(out p);
+                    f.Request.Mode = WorkMode.WifiCorporateWiredInternet;
+                    p.Snapshot.DefaultExitVerified = true; p.Snapshot.ExternalDefaultPreferred = false;
+                    p.Snapshot.Adapters[1].Kind = LinkKind.Ethernet;
+                    AdapterSnapshot wifi = p.Snapshot.Adapters[0];
+                    wifi.Kind = LinkKind.Wifi; wifi.Address = "10.83.10.42";
+                    wifi.PrefixLength = 21; wifi.Gateway = "10.83.8.1";
+                    wifi.DnsServers = new List<string> { "203.0.113.54" };
+                    for (int i = 0; i < 50; ++i)
+                        f.Request.Rules.Add(new ModeRule { Pattern = "case" + i + ".example.test", Target = RuleTarget.Corporate });
+                    // Excluding a single local IPv4 from a /21 leaves 11 local prefixes.
+                    // Use the address range independently of the route builder's hop choice.
+                    var borrowed = new HashSet<string>();
+                    foreach (string cidr in CorporateCidrPlanner.Build(f.Request, p.Snapshot).Routes)
+                    {
+                        uint first, last; string normalized;
+                        Assert(PlanningValidation.TryCidr(cidr, out first, out last, out normalized), "invalid CIDR");
+                        if (first < 0x0a530800u || last > 0x0a530fffu) continue;
+                        string k = Key(new DualResource { Kind = DualResourceKind.Route4, InterfaceId = Corp,
+                            Destination = normalized, NextHop = "0.0.0.0" });
+                        borrowed.Add(k); p.Values[k] = "metric=1";
+                    }
+                    Assert(borrowed.Count == 11, "fixture must contain eleven distinct on-link routes");
+                    f.Start();
+                    Assert(f.Journal.Stored.Entries.All(e => !borrowed.Contains(Key(e.Resource))), "borrowed route claimed");
+                    var audited = new HashSet<string>(); int reads = 0;
+                    p.BeforeResourceRead = delegate(DualResource r) {
+                        if (r.Kind != DualResourceKind.Route4) return;
+                        ++reads;
+                        if (borrowed.Contains(Key(r))) audited.Add(Key(r));
+                    };
+                    for (int i = 0; i < 720; ++i)
+                    {
+                        f.Now = f.Now.AddSeconds(10);
+                        Assert(f.Runtime.ValidateCurrent().Success && f.Runtime.IsActive, "periodic verification paused a healthy session");
+                    }
+                    p.BeforeResourceRead = null;
+                    Assert(audited.SetEquals(borrowed) && reads >= 120, "periodic checks never reached the local prefixes");
+                    Assert(f.Runtime.Stop(true).Success, "stop failed after repeated verification");
+                    Assert(borrowed.All(k => p.Values.ContainsKey(k) && p.Values[k] == "metric=1"), "pre-existing route changed");
+                    foreach (string k in borrowed) p.Values.Remove(k);
+                    f.AssertClean();
+                });
+                Test("batch shares gateway routes only for this session and records correct on-link owner", delegate
+                {
+                    BatchPlatform p; Fixture f = BatchFixture(out p);
+                    var foreign = new DualResource { Kind = DualResourceKind.Route4, InterfaceId = Corp,
+                        Destination = "10.0.0.0/8", NextHop = "192.0.2.1" };
+                    p.Values[Key(foreign)] = "metric=1";
+                    f.Start();
+                    Assert(p.RouteBatches == 1 && p.Specs.Any(x => x.Destination == "192.0.2.81/32" && x.NextHop == "0.0.0.0"),
+                        "duplicated batch or incorrect gateway");
+                    Assert(f.Journal.Stored.Entries.All(e => e.Resource.Owner == f.Journal.Stored.Owner && e.Applied)
+                        && !f.Journal.Stored.Entries.Any(e => Key(e.Resource) == Key(foreign)), "borrowed or unverified entry persisted");
+                    Assert(f.Runtime.Stop(true).Success && p.Values.ContainsKey(Key(foreign)), "borrowed gateway removed");
+                    p.Values.Remove(Key(foreign));
+                    f.Start();
+                    Assert(f.Journal.Stored.Entries.Any(e => Key(e.Resource) == Key(foreign) && e.Applied), "borrowed flag leaked across sessions");
+                    Assert(f.Runtime.Stop(true).Success, "new session stop failed"); f.AssertClean();
+                });
+                Test("prepared batch is reverified without per-route duplicate writes", delegate
+                {
+                    BatchPlatform p; Fixture f = BatchFixture(out p);
+                    Assert(f.Runtime.Arm(f.Request, true).Success, "prepare failed"); f.Start();
+                    Assert(p.RouteBatches == 1 && p.RouteVerifications == 1, "full verification lost or writes duplicated");
+                    Assert(f.Runtime.Stop(true).Success, "batch stop failed"); f.AssertClean();
+                });
+                Test("confirmed zero-write batch conflicts do not leave cleanup claims on other resources", delegate
+                {
+                    foreach (bool route in new[] { true, false })
+                    {
+                        BatchPlatform p; Fixture f = BatchFixture(out p);
+                        p.RejectRoutes = route; p.RejectNrpt = !route;
+                        Assert(!f.Runtime.Start(f.Request,true).Success, "preflight conflict admitted");
+                        f.AssertProtected();
+                        Assert(!f.Journal.Stored.Entries.Any(e => Key(e.Resource) == p.ForeignKey)
+                            && p.Values[p.ForeignKey] == (route ? "metric=37" : "server=192.0.2.53;owner=foreign"),
+                            "foreign resource journaled or removed");
+                        Assert(f.Runtime.Stop(true).Success && p.Values.ContainsKey(p.ForeignKey), "phantom cleanup claim remained");
+                    }
+                });
+                Test("a no-write receipt cannot overwrite another journal generation", delegate
+                {
+                    BatchPlatform p; Fixture f = BatchFixture(out p);
+                    p.RejectRoutes = p.ChangeJournal = true;
+                    Assert(!f.Runtime.Start(f.Request,true).Success && f.Runtime.State == "CleanupPending" &&
+                        p.Removes == 0 && f.Journal.Stored.Entries.Any(e => Key(e.Resource) == p.ForeignKey && !e.Applied),
+                        "external journal overwritten");
+                });
+                Test("second observation before a single write cannot create a phantom claim", delegate
+                {
+                    Fixture f = new Fixture(); int seen = 0; string foreign = null;
+                    f.Platform.BeforeResourceRead = delegate(DualResource r)
+                    {
+                        if (r.Kind != DualResourceKind.Route4 || ++seen != 2) return;
+                        foreign = Key(r); f.Platform.Values[foreign] = "metric=29";
+                    };
+                    Assert(!f.Runtime.Start(f.Request,true).Success && f.Platform.Values[foreign] == "metric=29" &&
+                        !f.Journal.Stored.Entries.Any(e => Key(e.Resource) == foreign), "read race claimed");
+                    f.AssertProtected();
+                });
+                Test("truncated batch receipt cannot authorize deletion after failed start or restart", delegate
+                {
+                    BatchPlatform p; Fixture f = BatchFixture(out p); p.PartialRoute = true;
+                    Assert(!f.Runtime.Start(f.Request,true).Success && f.Runtime.HasPending, "partial batch admitted");
+                    var unknown = f.Journal.Stored.Entries.Single(e => e.Resource.Destination == "10.0.0.0/8");
+                    Assert(!unknown.Applied && p.Values.ContainsKey(Key(unknown.Resource)), "partial batch claimed");
+                    var next = new DualNetworkRuntime(p, f.Journal, f.Dns, delegate { return f.Now; });
+                    Assert(!next.Stop(true).Success && p.Values.ContainsKey(Key(unknown.Resource)), "restart deleted unknown route");
+                });
+                Test("partial DNS reconciles exact owner but reappearance keeps listener and routes", delegate
+                {
+                    foreach (bool reappear in new[] { false, true })
+                    {
+                        BatchPlatform p; Fixture f = BatchFixture(out p); p.PartialNrpt = true; p.Reappear = reappear;
+                        Assert(!f.Runtime.Start(f.Request,true).Success && !f.Runtime.IsActive, "partial DNS admitted");
+                        if (!reappear) f.AssertProtected();
+                        else Assert(f.Runtime.HasPending && f.Dns.Running && !p.Calls.Contains("remove:Route4"), "DNS dependency stranded");
+                    }
+                });
+                Test("no journal reports untracked DNS and does not remove it", delegate
+                {
+                    BatchPlatform p; Fixture f = BatchFixture(out p); p.Orphans = 2;
+                    Assert(!f.Runtime.Stop(true).Success && p.Removes == 0 && f.Runtime.HasPending, "orphan sweep");
+                });
+                Test("explicit stop rejects changed journal before any network removal and distinguishes conflict", delegate
+                {
+                    Fixture f = new Fixture(); f.Start(); f.Journal.Stored.Entries[0].After = "changed";
+                    DualOperationResult result = f.Runtime.Stop(true);
+                    Assert(!result.Success && !result.Message.Contains("写盘失败") && result.Message.Contains("journal_changed")
+                        && f.Platform.Removes == 0 && f.Dns.Running, "journal competition not preserved");
+                });
+                Test("single gateway route remains external and a creation conflict cannot be called success", delegate
+                {
+                    Fixture f = new Fixture();
+                    var route = new DualResource { Kind = DualResourceKind.Route4, InterfaceId = Internet,
+                        Destination = "203.0.113.53/32", NextHop = "198.51.100.1" };
+                    f.Platform.Values[Key(route)] = "metric=1"; f.Start();
+                    Assert(f.Runtime.Stop(true).Success && f.Platform.Values.ContainsKey(Key(route)), "external gateway was adopted");
+                    f.Platform.Values.Remove(Key(route)); f.Platform.ConflictingRoutes.Add(route.Destination);
+                    Assert(!f.Runtime.Start(f.Request,true).Success && f.Platform.Skipped == 1 && !f.Runtime.IsActive,
+                        "competing DNS route silently skipped");
+                });
+                Test("arm then start never recreates an externally removed or altered borrowed DNS host route", delegate
+                {
+                    foreach (bool onLink in new[] { true, false })
+                    foreach (string change in new[] { null, "metric=99" })
+                    {
+                        BatchPlatform p; Fixture f = BatchFixture(out p);
+                        var shared = new DualResource { Kind = DualResourceKind.Route4,
+                            InterfaceId = onLink ? Corp : Internet,
+                            Destination = onLink ? "192.0.2.53/32" : "203.0.113.53/32",
+                            NextHop = onLink ? "0.0.0.0" : "198.51.100.1" };
+                        string key = Key(shared);
+                        p.Values[key] = "metric=1";
+                        Assert(f.Runtime.Arm(f.Request, true).Success &&
+                            !f.Journal.Stored.Entries.Any(e => Key(e.Resource) == key), "arm claimed borrowed DNS");
+                        int writes = p.Writes;
+                        if (change == null) p.Values.Remove(key); else p.Values[key] = change;
+                        var result = f.Runtime.Start(f.Request, true);
+                        Assert(!result.Success && !f.Runtime.IsActive && f.Dns.Starts == 0 && p.Writes == writes &&
+                            p.Read(shared) == change && f.Journal.Stored != null &&
+                            !f.Journal.Stored.Entries.Any(e => Key(e.Resource) == key), "start recreated or claimed changed DNS route");
+                        f.AssertProtected();
+                    }
+                });
+                Test("routing diagnostics omit raw addresses and exception text", delegate
+                {
+                    Fixture f = new Fixture(); f.Start();
+                    var messages = new List<string>();
+                    Action<string> previous = DualNetworkRuntime.RouteAnswersDiagnostic;
+                    try
+                    {
+                        DualNetworkRuntime.RouteAnswersDiagnostic = messages.Add;
+                        Assert(!f.Dns.ResolveRoute("127.0.0.1"), "unsafe address unexpectedly accepted");
+                        f.Platform.BeforeWrite = delegate { throw new IOException("fixture_private_detail 192.0.2.90"); };
+                        Assert(!f.Dns.ResolveRoute("192.0.2.90"), "simulated failure accepted");
+                    }
+                    finally { DualNetworkRuntime.RouteAnswersDiagnostic = previous; }
+                    Assert(messages.Contains("reject:unsafe-or-conflict") && messages.Any(m => m.Contains("exception stage=dns_route_write"))
+                        && messages.All(m => !m.Contains("127.0.0.1") && !m.Contains("192.0.2.90") && !m.Contains("fixture_private_detail")),
+                        "missing stage or private diagnostic data leaked");
+                });
                 Test("shared exact route is not claimed or deleted", delegate
                 {
                     Fixture f = new Fixture(); DualResource shared = new DualResource { Kind = DualResourceKind.Route4, InterfaceId = Corp, Destination = "192.0.2.53/32", NextHop = "0.0.0.0" };
@@ -1062,7 +1395,7 @@ namespace FastLinkDirectTool.Tests
                     Thread checker = new Thread(delegate() { checkedResult = f.Runtime.ValidateCurrent(); }); checker.Start();
                     try
                     {
-                        Assert(entered.WaitOne(2000), "Capture not entered."); Assert(f.Runtime.Stop(true).Success, "Stop blocked or failed during Capture."); f.Start();
+                        Assert(entered.WaitOne(2000), "Capture not entered."); DualOperationResult stopResult = f.Runtime.Stop(true); Assert(stopResult.Success, "Stop blocked or failed during Capture. " + stopResult.Message); f.Start();
                         Assert(f.Runtime.Generation > previous, "Generation not advanced.");
                     }
                     finally { release.Set(); Assert(checker.Join(5000), "Capture worker did not finish."); entered.Dispose(); release.Dispose(); }
@@ -1437,7 +1770,7 @@ namespace FastLinkDirectTool.Tests
                             case "admission": f.Platform.Snapshot.CorporateAdmissionVerified = false; break;
                             case "reachability": f.Platform.Snapshot.InternetReachabilityVerified = false; break;
                             case "permission": f.Platform.Snapshot.DualConnectionAllowed = false; break;
-                            case "default": f.Platform.Snapshot.ExternalDefaultPreferred = false; break;
+                            case "default": f.Platform.Snapshot.DefaultExitVerified = false; f.Platform.Snapshot.ExternalDefaultPreferred = true; break;
                             case "ipv6": f.Platform.Snapshot.Adapters[0].HasIpv6Default = true; break;
                             case "thirdPartyDns": f.Platform.Snapshot.OtherDnsPolicyPresent = true; break;
                             case "residual":
@@ -1630,7 +1963,7 @@ namespace FastLinkDirectTool.Tests
                 });
                 Test("mode three prepares external wire then company wifi and DNS with guarded stop", delegate
                 {
-                    Fixture f = new Fixture(); f.Request.Mode = WorkMode.WifiCorporateWiredInternet;
+                    Fixture f = new Fixture(); f.Request.Mode = WorkMode.WifiCorporateWiredInternet; f.Platform.Snapshot.DefaultExitVerified = true; f.Platform.Snapshot.ExternalDefaultPreferred = false;
                     f.Platform.Snapshot.Adapters[0].Kind = LinkKind.Wifi; f.Platform.Snapshot.Adapters[0].IsUp = false;
                     f.Platform.Snapshot.Adapters[1].Kind = LinkKind.Ethernet;
                     f.Platform.Snapshot.CorporateAdmissionVerified = false;
@@ -1645,9 +1978,9 @@ namespace FastLinkDirectTool.Tests
                     Assert(!f.Runtime.Stop().Success && f.Platform.Writes == writes && f.Dns.Pauses == pauses, "Unapproved stop changed mode-three egress.");
                     Assert(f.Runtime.Stop(true).Success, "Approved stop failed."); f.AssertClean();
                 });
-                Test("mode three failure retains wired priority and late answers cannot write", delegate
+                Test("mode three failure retains confirmed interface settings and late answers cannot write", delegate
                 {
-                    Fixture f = new Fixture(); f.Request.Mode = WorkMode.WifiCorporateWiredInternet;
+                    Fixture f = new Fixture(); f.Request.Mode = WorkMode.WifiCorporateWiredInternet; f.Platform.Snapshot.DefaultExitVerified = true; f.Platform.Snapshot.ExternalDefaultPreferred = false;
                     f.Platform.Snapshot.Adapters[0].Kind = LinkKind.Wifi; f.Platform.Snapshot.Adapters[1].Kind = LinkKind.Ethernet;
                     f.Start(); var callback = f.Dns.Callback; long epoch = f.Dns.Generation;
                     f.Platform.Snapshot.CorporateAdmissionVerified = false;
@@ -1671,16 +2004,54 @@ namespace FastLinkDirectTool.Tests
                         Assert(evidence.CanArchive && evidence.JournalFingerprint == DualJournalFingerprint.Compute(f.Journal.Stored) && evidence.Entries.Count == f.Journal.Stored.Entries.Count, "Durable evidence incomplete."); AssertNoReconciliationEffects(f);
                     });
                 });
+                Test("archive compares exact bytes even when the typed journal is unchanged", delegate
+                {
+                    foreach (var edit in new [] { "space", "future" }) WithJournalDirectory(delegate(string directory)
+                    {
+                        Fixture f = StaleFixture(false); string path = Path.Combine(directory, "dual-session.json");
+                        DualFileJournal journal = new DualFileJournal(path); journal.Save(f.Journal.Stored);
+                        var runtime = new DualNetworkRuntime(f.Platform, journal, f.Dns, delegate { return f.Now; });
+                        var evidence = runtime.ReviewStaleSession();
+                        var original = journal.Load();
+                        Assert(evidence.CanArchive && evidence.JournalBytesSha256 == original.LoadedBytesSha256 &&
+                            original.LoadedBytesSha256.Length == 64, "Raw archive evidence missing.");
+                        var json = File.ReadAllText(path);
+                        Assert(!json.Contains("LoadedBytesSha256"), "Observation metadata leaked into session.");
+                        File.WriteAllText(path, edit == "space" ? json + " " : json.Insert(1, "\"FutureOnly\":true,"));
+                        var altered = journal.Load();
+                        Assert(DualJournalFingerprint.Compute(original) == DualJournalFingerprint.Compute(altered) &&
+                            original.LoadedBytesSha256 != altered.LoadedBytesSha256, "Test must change only raw bytes.");
+                        byte[] newer = File.ReadAllBytes(path);
+                        bool refused = false;
+                        try { journal.ArchiveVerified(original, evidence); } catch (InvalidDataException) { refused = true; }
+                        Assert(refused && newer.SequenceEqual(File.ReadAllBytes(path)) &&
+                            !Directory.Exists(Path.Combine(directory, "journal-archive")), "Archive lost newer file.");
+                    });
+                });
+                Test("changed bytes during a read-only review invalidate it", delegate
+                {
+                    WithJournalDirectory(delegate(string directory)
+                    {
+                        Fixture f = StaleFixture(false);
+                        string path = Path.Combine(directory, "dual-session.json");
+                        var file = new DualFileJournal(path); file.Save(f.Journal.Stored);
+                        var runtime = new DualNetworkRuntime(f.Platform, file, f.Dns, delegate { return f.Now; });
+                        f.Platform.BeforeRead = delegate { f.Platform.BeforeRead = null; File.AppendAllText(path, " "); };
+                        Assert(!runtime.ReviewStaleSession().CanArchive && File.Exists(path), "File drift ignored.");
+                        AssertNoReconciliationEffects(f);
+                    });
+                });
                 Test("file archive CAS refuses modified original and retains it", delegate
                 {
                     WithJournalDirectory(delegate(string directory)
                     {
                         Fixture f = StaleFixture(false); string path = Path.Combine(directory, "dual-session.json");
-                        DualReconciliationReport report = f.Runtime.ReviewStaleSession();
                         DualFileJournal journal = new DualFileJournal(path); journal.Save(f.Journal.Stored);
+                        var original = journal.Load();
+                        DualReconciliationReport report = new DualNetworkRuntime(f.Platform, journal, f.Dns, delegate { return f.Now; }).ReviewStaleSession();
                         DualJournalDocument changed = journal.Load(); changed.Entries[0].Applied = !changed.Entries[0].Applied; journal.Save(changed);
                         byte[] bytes = File.ReadAllBytes(path); bool failed = false;
-                        try { journal.ArchiveVerified(f.Journal.Stored, report); } catch { failed = true; }
+                        try { journal.ArchiveVerified(original, report); } catch { failed = true; }
                         Assert(failed && File.Exists(path) && bytes.SequenceEqual(File.ReadAllBytes(path)), "CAS changed or lost newer original."); AssertNoReconciliationEffects(f);
                     });
                 });
@@ -1690,23 +2061,24 @@ namespace FastLinkDirectTool.Tests
                     {
                         Fixture f = StaleFixture(false); string path = Path.Combine(directory, "dual-session.json");
                         DualFileJournal journal = new DualFileJournal(path); journal.Save(f.Journal.Stored); byte[] bytes = File.ReadAllBytes(path);
-                        DualReconciliationReport report = f.Runtime.ReviewStaleSession(); bool failed = false;
+                        var original = journal.Load();
+                        DualReconciliationReport report = new DualNetworkRuntime(f.Platform, journal, f.Dns, delegate { return f.Now; }).ReviewStaleSession(); bool failed = false;
                         if (lockOriginal)
                         {
                             using (FileStream busy = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
-                                try { journal.ArchiveVerified(f.Journal.Stored, report); } catch { failed = true; }
+                                try { journal.ArchiveVerified(original, report); } catch { failed = true; }
                         }
                         else
                         {
                             File.WriteAllText(Path.Combine(directory, "journal-archive"), "fixture directory blocker");
-                            try { journal.ArchiveVerified(f.Journal.Stored, report); } catch { failed = true; }
+                            try { journal.ArchiveVerified(original, report); } catch { failed = true; }
                         }
                         Assert(failed && File.Exists(path) && bytes.SequenceEqual(File.ReadAllBytes(path)), "Failed archive removed original."); AssertNoReconciliationEffects(f);
                     });
                 });
                 Test("mode three permits verified external IPv6 without changing its routes", delegate
                 {
-                    Fixture f = new Fixture(); f.Request.Mode = WorkMode.WifiCorporateWiredInternet;
+                    Fixture f = new Fixture(); f.Request.Mode = WorkMode.WifiCorporateWiredInternet; f.Platform.Snapshot.DefaultExitVerified = true; f.Platform.Snapshot.ExternalDefaultPreferred = false;
                     f.Platform.Snapshot.Adapters[0].Kind = LinkKind.Wifi; f.Platform.Snapshot.Adapters[1].Kind = LinkKind.Ethernet;
                     f.Platform.Snapshot.Adapters[1].HasIpv6Default = true; f.Platform.Snapshot.Adapters[1].Ipv6RouteSignature = "::/0|fe80::1|256|25";
                     f.Start(); Assert(f.Runtime.IsActive && f.Platform.Snapshot.Adapters[1].Ipv6RouteSignature == "::/0|fe80::1|256|25", "External IPv6 start failed or altered route.");
@@ -1714,7 +2086,7 @@ namespace FastLinkDirectTool.Tests
                 });
                 Test("mode three IPv6 gateway change stops DNS but keeps external metric", delegate
                 {
-                    Fixture f = new Fixture(); f.Request.Mode = WorkMode.WifiCorporateWiredInternet;
+                    Fixture f = new Fixture(); f.Request.Mode = WorkMode.WifiCorporateWiredInternet; f.Platform.Snapshot.DefaultExitVerified = true; f.Platform.Snapshot.ExternalDefaultPreferred = false;
                     f.Platform.Snapshot.Adapters[0].Kind = LinkKind.Wifi; f.Platform.Snapshot.Adapters[1].Kind = LinkKind.Ethernet;
                     f.Platform.Snapshot.Adapters[1].HasIpv6Default = true; f.Platform.Snapshot.Adapters[1].Ipv6RouteSignature = "::/0|fe80::1|256|25";
                     f.Start(); int writes = f.Platform.Writes;
@@ -1725,7 +2097,7 @@ namespace FastLinkDirectTool.Tests
                 {
                     foreach (bool third in new[] { false, true })
                     {
-                        Fixture f = new Fixture(); f.Request.Mode = WorkMode.WifiCorporateWiredInternet;
+                        Fixture f = new Fixture(); f.Request.Mode = WorkMode.WifiCorporateWiredInternet; f.Platform.Snapshot.DefaultExitVerified = true; f.Platform.Snapshot.ExternalDefaultPreferred = false;
                         f.Platform.Snapshot.Adapters[0].Kind = LinkKind.Wifi; f.Platform.Snapshot.Adapters[1].Kind = LinkKind.Ethernet;
                         AdapterSnapshot changed = third ? new AdapterSnapshot { Id = "33333333-3333-3333-3333-333333333333", Kind = LinkKind.Ethernet, IsPhysical = true, IsUp = true } : f.Platform.Snapshot.Adapters[0];
                         changed.HasIpv6Default = true; changed.Ipv6RouteSignature = "::/0|fe80::1|256|25";

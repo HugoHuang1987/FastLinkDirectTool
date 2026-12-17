@@ -167,7 +167,11 @@ namespace FastLinkDirectTool.Modes
                 {
                     case "capture": case "read.Metric4": case "write.Metric4":
                     case "read.Route4": case "cleanup_read.Route4": case "write.Route4": case "remove.Route4":
-                    case "read.Nrpt": case "write.Nrpt": case "remove.Nrpt": break;
+                    case "read.Nrpt": case "write.Nrpt": case "remove.Nrpt":
+                    case "batch_write.Route4": case "batch_readback.Route4": case "batch_remove.Route4":
+                    case "batch_verify.Route4": case "batch_recovery.Route4":
+                    case "batch_write.Nrpt": case "batch_readback.Nrpt": case "batch_remove.Nrpt":
+                    case "batch_verify.Nrpt": case "batch_recovery.Nrpt": case "batch_preflight.Nrpt": break;
                     default: operation = "other"; break;
                 }
                 long now = milliseconds();
@@ -208,9 +212,10 @@ namespace FastLinkDirectTool.Modes
 
     // Construction is inert. Capture performs bounded reads only. Network writes
     // are exposed solely through the transaction interface and revalidate identity.
-    public sealed class DualNetworkWindowsPlatform : IDualNetworkPlatform, IDualCleanupReadPlatform, IDualBatchNrptPlatform, IDualBatchRoutePlatform
+    public sealed class DualNetworkWindowsPlatform : IDualNetworkPlatform, IDualCleanupReadPlatform, IDualBatchNrptPlatform, IDualBatchRoutePlatform, IDualBatchCleanupPlatform, IDualOrphanInspectionPlatform, IDualRecoveryInspectionPlatform
     {
         private const string Marker = "DUAL_JSON:";
+
         private const string OwnerPrefix = "FastLinkDirectTool.DualNetwork:";
         private static class WorkerHolder
         {
@@ -226,9 +231,6 @@ namespace FastLinkDirectTool.Modes
         private readonly object sync = new object();
         private readonly Dictionary<string, DualAdapterData> bindings = new Dictionary<string, DualAdapterData>(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> sessionOwners = new HashSet<string>(StringComparer.Ordinal);
-        // Routes that already existed with the wanted tuple and were borrowed, not
-        // created. Cleanup must not delete these.
-        internal readonly HashSet<string> BorrowedRoutes = new HashSet<string>(StringComparer.Ordinal);
         private readonly Dictionary<string, string> observed = new Dictionary<string, string>(StringComparer.Ordinal);
         private string stableSignature;
         private Dictionary<string, string> stableFields;
@@ -623,7 +625,7 @@ namespace FastLinkDirectTool.Modes
                 ValidateResource(resource);
                 if (resource.Kind != DualResourceKind.Nrpt && !bindings.ContainsKey(CanonicalGuid(resource.InterfaceId))) Capture();
                 if (resource.Kind == DualResourceKind.Nrpt) sessionOwners.Add(resource.Owner);
-                string value = Execute<DualValueData>(BuildResourceScript(resource, "read", null), 15000, true, "read." + resource.Kind).Value;
+                string value = Execute<DualValueData>(BuildResourceScript(resource, "read", null), 20000, true, "read." + resource.Kind).Value;
                 observed[ResourceKey(resource)] = value;
                 return value;
             }
@@ -644,124 +646,282 @@ namespace FastLinkDirectTool.Modes
             lock (sync) { return BuildRouteBatchScript(routes); }
         }
 
-        private string BuildRouteBatchScript(IList<DualRouteSpec> routes)
+        private static string RefuseBeforeWrite(string code)
         {
-                if (!IsAdministrator) throw new InvalidOperationException("双网操作需要管理员权限；不会自动提权。");
-                StringBuilder script = new StringBuilder("$ErrorActionPreference='Stop';Set-StrictMode -Version 2.0;\n");
-                // One identity guard per distinct interface used by the batch.
-                List<string> guarded = new List<string>();
-                foreach (DualRouteSpec spec in routes)
-                {
-                    string id = CanonicalGuid(spec.InterfaceId);
-                    if (id == null) throw new InvalidOperationException("路由接口未确认");
-                    if (guarded.Contains(id, StringComparer.OrdinalIgnoreCase)) continue;
-                    guarded.Add(id);
-                    script.Append(IdentityGuard(new DualResource { Kind = DualResourceKind.Metric4, InterfaceId = id }, false));
-                }
-                script.Append("$want=@();\n");
-                foreach (DualRouteSpec spec in routes)
-                {
-                    DualAdapterData bound = bindings[CanonicalGuid(spec.InterfaceId)];
-                    script.Append("$want+=(@{ix=").Append(bound.Index.ToString(CultureInfo.InvariantCulture))
-                        .Append(";d=").Append(Q(spec.Destination))
-                        .Append(";n=").Append(Q(spec.NextHop))
-                        .Append(";m=").Append(spec.Metric.ToString(CultureInfo.InvariantCulture)).Append(";made=$false});\n");
-                }
-                // Classify every destination from a single enumeration, then write.
-                script.Append(@"$all=@(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop);
-# A destination already present on the same interface is borrowable: the adapter
-# own on-link subnet routes (next hop 0.0.0.0) legitimately collide with a
-# corporate CIDR, and the per-route path borrows them instead of failing. Only a
-# different interface, or the same interface with a conflicting explicit next hop,
-# is a real conflict.
-$bad=@();foreach($w in $want){$hit=@($all|Where-Object {$_.DestinationPrefix -eq $w.d});if($hit.Count -gt 1){$bad+=$w.d}elseif($hit.Count -eq 1){$h=$hit[0];if([int]$h.InterfaceIndex -ne $w.ix -or ([string]$h.NextHop -ne '0.0.0.0' -and [string]$h.NextHop -ne $w.n)){$bad+=$w.d}}};
-if($bad.Count -gt 0){throw 'route_batch_conflict'};
-$made=@();try{foreach($w in $want){$hit=@($all|Where-Object {$_.DestinationPrefix -eq $w.d -and [int]$_.InterfaceIndex -eq $w.ix});if($hit.Count -eq 0){New-NetRoute -AddressFamily IPv4 -InterfaceIndex $w.ix -DestinationPrefix $w.d -NextHop $w.n -RouteMetric $w.m -PolicyStore ActiveStore -ErrorAction Stop | Out-Null;$w.made=$true;$made+=$w}}}catch{foreach($w in $made){try{Remove-NetRoute -DestinationPrefix $w.d -InterfaceIndex $w.ix -NextHop $w.n -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue}catch{}};throw};
-$after=@(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop);
-$missing=@();foreach($w in $want){$hit=@($after|Where-Object {$_.DestinationPrefix -eq $w.d -and [int]$_.InterfaceIndex -eq $w.ix});if($hit.Count -ne 1){$missing+=$w.d}elseif($w.made -and ([string]$hit[0].NextHop -ne $w.n -or [int]$hit[0].RouteMetric -ne $w.m)){$missing+=$w.d}};
-if($missing.Count -gt 0){throw 'route_batch_readback_mismatch'};
-$borrowed=@();foreach($w in $want){if(-not $w.made){$borrowed+=$w.d}};
-Write-Output ('DUAL_JSON:'+(@{Value=('count='+$want.Count+';borrowed='+($borrowed -join ','))}|ConvertTo-Json -Compress -Depth 4));");
-                return script.ToString();
+            // Only emit before the first mutating cmdlet of this command. Failed
+            // writes and readback failures follow the ordinary uncertainty path.
+            return "Write-Output ('DUAL_JSON:'+(@{Value=" + Q("no_write:" + code) +
+                "}|ConvertTo-Json -Compress));return;";
         }
 
-        public void WriteRouteBatch(IList<DualRouteSpec> routes)
+        private string BuildRouteBatchScript(IList<DualRouteSpec> routes, bool verifyOnly = false)
         {
-            if (routes == null || routes.Count == 0) return;
-            if (routes.Count > 4096) throw new ArgumentException("路由批量数量超出上限");
+            if (!IsAdministrator) throw new InvalidOperationException("双网操作需要管理员权限；不会自动提权。");
+            var script = new StringBuilder("$ErrorActionPreference='Stop';Set-StrictMode -Version 2.0;\n$want=@();\n");
+            var guarded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var destinations = new HashSet<string>(StringComparer.Ordinal);
+            foreach (DualRouteSpec spec in routes)
+            {
+                DualResource resource = new DualResource { Kind = DualResourceKind.Route4, InterfaceId = spec.InterfaceId,
+                    Destination = spec.Destination, NextHop = spec.NextHop };
+                ValidateResource(resource);
+                if (spec.Metric != 1 || !destinations.Add(spec.Destination))
+                    throw new ArgumentException("批量路由的跃点或目标重复，拒绝写入。");
+                string id = CanonicalGuid(spec.InterfaceId);
+                // Validate every local tuple. Emit expensive live identity/address/
+                // gateway guards once per participating adapter.
+                string guard = IdentityGuard(resource, true);
+                if (guarded.Add(id)) script.Append(guard);
+                script.Append("$want+=@{ix=").Append(bindings[id].Index.ToString(CultureInfo.InvariantCulture))
+                    .Append(";d=").Append(Q(spec.Destination)).Append(";n=").Append(Q(spec.NextHop)).Append(";m=1};\n");
+            }
+            // No blind rollback here. If interrupted, the journal is provisional,
+            // so an external same-value route cannot be deleted on a later retry.
+            script.Append(@"function Read-RouteMap {
+ $map=@{};foreach($row in @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop)){
+  $key=[string]$row.DestinationPrefix;if($map.ContainsKey($key)){$map[$key]=$null}else{$map[$key]=$row}
+ };return $map
+};
+function Test-Exact($row,$w){
+ return ($null -ne $row -and [int]$row.InterfaceIndex -eq $w.ix -and [string]$row.NextHop -ceq $w.n -and [int]$row.RouteMetric -eq $w.m)
+};");
+            if (verifyOnly)
+            {
+                script.Append(@"$after=Read-RouteMap;
+foreach($w in $want){if(-not (Test-Exact $after[$w.d] $w)){throw 'route_batch_readback_mismatch'}};
+$list=$want;");
+                return script.ToString();
+            }
+            script.Append(@"$before=Read-RouteMap;
+foreach($w in $want){if($before.ContainsKey($w.d) -and -not (Test-Exact $before[$w.d] $w)){").Append(RefuseBeforeWrite("route_batch_conflict")).Append(@"}};
+$receipt='';
+foreach($w in $want){
+ if($before.ContainsKey($w.d)){$receipt+='B'}else{
+  New-NetRoute -AddressFamily IPv4 -InterfaceIndex $w.ix -DestinationPrefix $w.d -NextHop $w.n -RouteMetric $w.m -PolicyStore ActiveStore -ErrorAction Stop | Out-Null;
+  $receipt+='C'
+ }
+};
+$after=Read-RouteMap;
+foreach($w in $want){if(-not (Test-Exact $after[$w.d] $w)){throw 'route_batch_readback_mismatch'}};
+Write-Output ('DUAL_JSON:'+(@{Value=$receipt}|ConvertTo-Json -Compress -Depth 4));");
+            return script.ToString();
+        }
+
+        public void VerifyRouteBatch(IList<DualRouteSpec> routes)
+        {
+            lock (sync) CheckBatchCount(BuildRouteBatchScript(routes, true), routes.Count, "batch_readback.Route4", true);
+        }
+
+        public IDictionary<string, bool> WriteRouteBatch(IList<DualRouteSpec> routes)
+        {
+            if (routes == null || routes.Count > 4096) throw new ArgumentException("路由批量数量无效。");
+            var created = new Dictionary<string, bool>(StringComparer.Ordinal);
+            if (routes.Count == 0) return created;
             lock (sync)
             {
-                string built = BuildRouteBatchScript(routes);
-                DualValueData result = Execute<DualValueData>(built, 60000, false, "batch_write.Route4");
-                string expectedPrefix = "count=" + routes.Count.ToString(CultureInfo.InvariantCulture) + ";borrowed=";
-                if (result.Value == null || !result.Value.StartsWith(expectedPrefix, StringComparison.Ordinal))
-                    throw new InvalidOperationException("路由批量写入读回不一致，保留恢复记录");
-                string borrowedText = result.Value.Substring(expectedPrefix.Length);
-                HashSet<string> borrowedSet = new HashSet<string>(
-                    borrowedText.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase);
-                foreach (DualRouteSpec spec in routes)
-                {
-                    string id = CanonicalGuid(spec.InterfaceId);
-                    DualResource resource = new DualResource { Kind = DualResourceKind.Route4, InterfaceId = id, Destination = spec.Destination, NextHop = spec.NextHop };
-                    observed[ResourceKey(resource)] = "metric=" + spec.Metric.ToString(CultureInfo.InvariantCulture);
-                    if (borrowedSet.Contains(spec.Destination)) BorrowedRoutes.Add(ResourceKey(resource));
-                }
+                string script = BuildRouteBatchScript(routes);
+                string receipt = Execute<DualValueData>(script, 20000, false, "batch_write.Route4").Value;
+                if (receipt == "no_write:route_batch_conflict")
+                    throw new DualNoWriteConflictException("路由目标、接口、下一跳或跃点冲突，本批未写入。");
+                if (receipt == null || receipt.Length != routes.Count || receipt.Any(c => c != 'C' && c != 'B'))
+                    throw new InvalidOperationException("路由批量回执不完整，保留恢复记录。");
+                for (int i = 0; i < routes.Count; ++i) created.Add(routes[i].Destination, receipt[i] == 'C');
+                return created;
             }
         }
 
+        private const string NrptChecks = @"
+function Test-SessionRule($rule,$ns){
+ return (@($rule.Namespace).Count -eq 1 -and @($rule.Namespace) -icontains $ns -and
+  [string]$rule.Comment -ceq $owner -and @($rule.NameServers).Count -eq 1 -and [string]$rule.NameServers -ceq '127.0.0.1')
+}
+function Find-Namespace($rows,$ns){
+ foreach($r in $rows){if(@($r.Namespace) -icontains $ns){$r}}
+}
+";
+        private const string CountReceipt = @"
+Write-Output ('DUAL_JSON:'+(@{Value=('count='+$list.Count)}|ConvertTo-Json -Compress -Depth 4));";
 
-        // Installs every per-rule DNS namespace in one command. The single-rule
-        // path costs three round trips per namespace, and the listener refuses
-        // queries until the whole set is committed, so doing this one name at a
-        // time leaves DNS broken for minutes on a large rule set.
-        //
-        // Fail closed: the command verifies, for every namespace, that it is
-        // either absent or already owned by this session, BEFORE writing
-        // anything. If any namespace belongs to a different owner the command
-        // throws and nothing is written, so the caller's rollback sees the same
-        // state it started from.
+        private void CheckBatchCount(string script, int count, string operation, bool readOnly, bool firstNrptCommand = false)
+        {
+            string value = Execute<DualValueData>(script + CountReceipt, 20000, readOnly, operation).Value;
+            if (firstNrptCommand && value == "no_write:nrpt_ownership_conflict")
+                throw new DualNoWriteConflictException("DNS 命名空间归属冲突，本批未写入。");
+            if (value != "count=" + count.ToString(CultureInfo.InvariantCulture))
+                throw new InvalidOperationException("批量操作回执数量不一致，保留恢复记录。");
+        }
+
+        private static StringBuilder NrptCommand(IEnumerable<string> namespaces, string owner)
+        {
+            var script = new StringBuilder("$ErrorActionPreference='Stop';Set-StrictMode -Version 2.0;\n");
+            script.Append("$owner=").Append(Q(owner)).Append(";$list=@(")
+                .Append(string.Join(",", namespaces.Select(Q).ToArray())).Append(");\n").Append(NrptChecks);
+            return script;
+        }
+
+        // Preflight the complete list before any addition. Each bounded write
+        // rechecks identity and ownership and reads back a single snapshot.
+        // Partial commands are reconciled by the paused journal owner only.
         public void WriteNrptBatch(IList<string> namespaces, string owner)
         {
             if (namespaces == null || namespaces.Count == 0) return;
-            if (namespaces.Count > 4096) throw new ArgumentException("DNS 批量命名空间数量超出上限");
+            if (namespaces.Count > 4096 || namespaces.Distinct(StringComparer.OrdinalIgnoreCase).Count() != namespaces.Count)
+                throw new ArgumentException("DNS 命名空间重复或数量过多。");
             ValidateOwner(owner);
+            foreach (string ns in namespaces)
+                ValidateResource(new DualResource { Kind = DualResourceKind.Nrpt, Namespace = ns, Owner = owner });
             lock (sync)
             {
                 if (!IsAdministrator) throw new InvalidOperationException("双网操作需要管理员权限；不会自动提权。");
-                // Both physical roles must still be the adapters this session
-                // captured; a batch is a mutation, so it carries the same guards.
-                foreach (string role in new[] { CorporateAdapterId, InternetAdapterId })
+                string guard = ConnectedRoleGuard(CorporateAdapterId) + ConnectedRoleGuard(InternetAdapterId);
+                string preflight = @"
+$existing=@(Get-DnsClientNrptRule -ErrorAction Stop);
+foreach($ns in $list){
+ $hit=@(Find-Namespace $existing $ns);
+ if($hit.Count -gt 1 -or ($hit.Count -eq 1 -and -not (Test-SessionRule $hit[0] $ns))){" + RefuseBeforeWrite("nrpt_ownership_conflict") + @"}
+};";
+                const string verify = @"
+$after=@(Get-DnsClientNrptRule -ErrorAction Stop);
+foreach($ns in $list){
+ $hit=@(Find-Namespace $after $ns);
+ if($hit.Count -ne 1 -or -not (Test-SessionRule $hit[0] $ns)){throw 'nrpt_batch_readback_mismatch'}
+};";
+                const int chunk = 24;
+                if (namespaces.Count > chunk)
+                    CheckBatchCount(NrptCommand(namespaces, owner).Append(preflight).ToString(), namespaces.Count, "batch_preflight.Nrpt", true, true);
+                for (int i = 0; i < namespaces.Count; i += chunk)
                 {
-                    if (TryGuid(role) == null) throw new InvalidOperationException("写入 DNS 策略前必须确认两个物理接口。");
+                    var part = namespaces.Skip(i).Take(chunk).ToList();
+                    var script = NrptCommand(part, owner).Append(guard).Append(preflight).Append(@"
+foreach($ns in $list){
+ if(@(Find-Namespace $existing $ns).Count -eq 0){
+  Add-DnsClientNrptRule -Namespace $ns -NameServers '127.0.0.1' -Comment $owner -DisplayName $owner -ErrorAction Stop | Out-Null
+ }
+};").Append(verify);
+                    CheckBatchCount(script.ToString(), part.Count, "batch_write.Nrpt", false, i == 0);
                 }
-                string guard = "";
-                foreach (string role in new[] { CorporateAdapterId, InternetAdapterId })
-                    guard += IdentityGuard(new DualResource { Kind = DualResourceKind.Metric4, InterfaceId = CanonicalGuid(role) }, false);
-
-                StringBuilder script = new StringBuilder("$ErrorActionPreference='Stop';Set-StrictMode -Version 2.0;\n");
-                script.Append(guard);
-                script.Append("$owner=").Append(Q(owner)).Append(";$list=@(")
-                    .Append(string.Join(",", namespaces.Select(Q).ToArray())).Append(");\n")
-                    // One enumeration, then classify every requested namespace
-                    // before mutating: refuse on the first foreign or ambiguous hit.
-                    .Append("$existing=@(Get-DnsClientNrptRule -ErrorAction Stop);\n")
-                    .Append("$conflict=@();foreach($ns in $list){foreach($r in @($existing)){if(@($r.Namespace) -icontains $ns){if([string]$r.Comment -cne $owner){$conflict+=$ns}}}};\n")
-                    .Append("if($conflict.Count -gt 0){throw 'nrpt_ownership_conflict'};\n")
-                    .Append("$made=@();try{foreach($ns in $list){$hit=@($existing|Where-Object { @($_.Namespace) -icontains $ns });if($hit.Count -eq 0){Add-DnsClientNrptRule -Namespace $ns -NameServers '127.0.0.1' -Comment $owner -DisplayName $owner -ErrorAction Stop | Out-Null;$made+=$ns}};}catch{foreach($ns in $made){try{Get-DnsClientNrptRule -ErrorAction Stop|Where-Object { @($_.Namespace) -icontains $ns -and [string]$_.Comment -ceq $owner }|Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue}catch{}};throw};\n")
-                    // Verify the whole set in the same command so a partial write
-                    // can never be reported as success.
-                    .Append("$bad=@();foreach($ns in $list){$hit=@(Get-DnsClientNrptRule -ErrorAction Stop|Where-Object { @($_.Namespace) -icontains $ns });if($hit.Count -ne 1 -or [string]$hit[0].Comment -cne $owner -or [string]$hit[0].NameServers -ne '127.0.0.1'){$bad+=$ns}};\n")
-                    .Append("if($bad.Count -gt 0){throw 'nrpt_batch_readback_mismatch'};\n")
-                    .Append("Write-Output ('DUAL_JSON:'+(@{Value=('count='+$list.Count)}|ConvertTo-Json -Compress -Depth 4));");
-                DualValueData result = Execute<DualValueData>(script.ToString(), 60000, false, "batch_write.Nrpt");
-                if (result.Value != "count=" + namespaces.Count.ToString(CultureInfo.InvariantCulture))
-                    throw new InvalidOperationException("DNS 批量写入读回数量不一致，保留恢复记录");
-                foreach (string ns in namespaces) observed[ResourceKey(new DualResource { Kind = DualResourceKind.Nrpt, Namespace = ns, Owner = owner })] = "server=127.0.0.1;owner=" + owner;
-                // Register ownership or the next Capture() treats these very rules
-                // as a foreign DNS policy and refuses: OtherDnsPolicyPresent is
-                // computed from Comment values that are not in this set. The
-                // per-resource path gets this for free via Read().
+                if (namespaces.Count > chunk)
+                    CheckBatchCount(NrptCommand(namespaces, owner).Append(verify).ToString(), namespaces.Count, "batch_readback.Nrpt", true);
                 sessionOwners.Add(owner);
+            }
+        }
+
+        private string BuildNrptCleanup(IList<DualJournalEntry> entries, string owner, bool verifyOnly)
+        {
+            var script = NrptCommand(entries.Select(e => e.Resource.Namespace), owner);
+            if (!verifyOnly) script.Append(@"
+$before=@(Get-DnsClientNrptRule -ErrorAction Stop);
+foreach($ns in $list){
+ $hit=@(Find-Namespace $before $ns);
+ if($hit.Count -eq 0){continue};
+ if($hit.Count -ne 1 -or -not (Test-SessionRule $hit[0] $ns)){throw 'nrpt_ownership_conflict'};
+ $name=[string]$hit[0].Name;
+ if([string]::IsNullOrWhiteSpace($name)){throw 'nrpt_ownership_conflict'};
+ $current=@(Get-DnsClientNrptRule -Name $name -ErrorAction Stop);
+ if($current.Count -ne 1 -or [string]$current[0].Name -cne $name -or -not (Test-SessionRule $current[0] $ns)){throw 'nrpt_ownership_conflict'};
+ Remove-DnsClientNrptRule -Name $name -Force -ErrorAction Stop;
+};");
+            return script.Append(@"
+$after=@(Get-DnsClientNrptRule -ErrorAction Stop);
+foreach($ns in $list){if(@(Find-Namespace $after $ns).Count -ne 0){throw 'nrpt_batch_readback_mismatch'}};
+").ToString();
+        }
+
+        private string BuildRouteCleanup(IList<DualJournalEntry> entries, bool verifyOnly, bool recovery = false)
+        {
+            var script = new StringBuilder("$ErrorActionPreference='Stop';Set-StrictMode -Version 2.0;\n$list=@();\n");
+            var guarded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (DualJournalEntry entry in entries)
+            {
+                DualResource r = entry.Resource;
+                string id = CanonicalGuid(r.InterfaceId);
+                if (!bindings.ContainsKey(id)) Capture();
+                if (guarded.Add(id)) script.Append(IdentityGuard(r, false));
+                script.Append("$list+=@{ix=").Append(bindings[id].Index.ToString(CultureInfo.InvariantCulture))
+                    .Append(";d=").Append(Q(r.Destination)).Append(";n=").Append(Q(r.NextHop))
+                    .Append(";owned=").Append(entry.Applied && !entry.Restored ? "$true" : "$false").Append("};\n");
+            }
+            if (recovery) return script.Append(@"
+$rows=@(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop);
+foreach($w in $list){
+ $hit=@($rows | Where-Object { $_.DestinationPrefix -ceq $w.d });
+ if($hit.Count -eq 0){continue};
+ if(-not $w.owned -or $hit.Count -ne 1 -or [int]$hit[0].InterfaceIndex -ne $w.ix -or
+    [string]$hit[0].NextHop -cne $w.n -or [int]$hit[0].RouteMetric -ne 1){throw 'route_concurrent_change'}
+};").ToString();
+            script.Append(@"
+function Find-ExactRoute($rows,$w){
+ foreach($r in $rows){
+  if($r.DestinationPrefix -ceq $w.d -and [int]$r.InterfaceIndex -eq $w.ix -and [string]$r.NextHop -ceq $w.n){$r}
+ }
+};");
+            if (!verifyOnly) script.Append(@"
+$before=@(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop);
+foreach($w in $list){
+ $hit=@(Find-ExactRoute $before $w);
+ if($hit.Count -eq 0){continue};
+ if(-not $w.owned -or $hit.Count -ne 1 -or [int]$hit[0].RouteMetric -ne 1){throw 'route_concurrent_change'};
+ $current=@(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix $w.d -InterfaceIndex $w.ix -PolicyStore ActiveStore -ErrorAction Stop | Where-Object { $_.DestinationPrefix -ceq $w.d -and [int]$_.InterfaceIndex -eq $w.ix -and [string]$_.NextHop -ceq $w.n });
+ if($current.Count -ne 1 -or [int]$current[0].RouteMetric -ne 1){throw 'route_concurrent_change'};
+ $current[0] | Remove-NetRoute -Confirm:$false -ErrorAction Stop
+};");
+            return script.Append(@"
+$after=@(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop);
+foreach($w in $list){if(@(Find-ExactRoute $after $w).Count -ne 0){throw 'route_batch_readback_mismatch'}};
+").ToString();
+        }
+
+        private static string BuildNrptRecovery(IList<DualJournalEntry> entries, string owner)
+        {
+            var script = NrptCommand(entries.Select(e => e.Resource.Namespace), owner);
+            script.Append("$restored=@(").Append(string.Join(",", entries.Where(e => e.Restored)
+                .Select(e => Q(e.Resource.Namespace)).ToArray())).Append(@");
+$rows=@(Get-DnsClientNrptRule -ErrorAction Stop);
+foreach($ns in $list){
+ $hit=@(Find-Namespace $rows $ns);
+ if($hit.Count -eq 0){continue};
+ if($restored -icontains $ns -or $hit.Count -ne 1 -or -not (Test-SessionRule $hit[0] $ns)){throw 'nrpt_ownership_conflict'}
+};");
+            return script.ToString();
+        }
+
+        public void VerifyRecoveryBatch(IList<DualJournalEntry> entries, string owner)
+        { ProcessDependencies(entries, owner, true, true); }
+
+        public void CleanupBatch(IList<DualJournalEntry> entries, string owner, bool verifyOnly)
+        { ProcessDependencies(entries, owner, verifyOnly, false); }
+
+        private void ProcessDependencies(IList<DualJournalEntry> entries, string owner, bool verifyOnly, bool recovery)
+        {
+            ValidateOwner(owner);
+            if (entries == null || entries.Count == 0 || entries.Count > 96) throw new ArgumentException("无效的清理批次。");
+            lock (sync)
+            {
+                if (!verifyOnly && !IsAdministrator) throw new InvalidOperationException("清理需要管理员权限。");
+                var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                DualResourceKind kind = entries[0].Resource.Kind;
+                foreach (DualJournalEntry entry in entries)
+                {
+                    DualResource r = entry.Resource;
+                    ValidateResource(r);
+                    ValidateValue(r, entry.After);
+                    if (r.Owner != owner || r.Kind != kind || kind == DualResourceKind.Metric4 ||
+                        (kind == DualResourceKind.Route4 && entry.After != "metric=1") ||
+                        entry.Before != null || (!recovery && entry.Restored != verifyOnly) || !keys.Add(ResourceKey(r)))
+                        throw new InvalidOperationException("资源归属、原值或清理状态不符，保留现状。");
+                }
+                if (recovery)
+                {
+                    string inspection = kind == DualResourceKind.Nrpt ? BuildNrptRecovery(entries, owner)
+                        : BuildRouteCleanup(entries, true, true);
+                    CheckBatchCount(inspection, entries.Count, "batch_recovery." + kind, true);
+                    return;
+                }
+                string script = kind == DualResourceKind.Nrpt
+                    ? BuildNrptCleanup(entries, owner, verifyOnly) : BuildRouteCleanup(entries, verifyOnly);
+                CheckBatchCount(script, entries.Count, (verifyOnly ? "batch_verify." : "batch_remove.") + kind, verifyOnly);
+                foreach (DualJournalEntry entry in entries) observed.Remove(ResourceKey(entry.Resource));
+                if (kind == DualResourceKind.Nrpt && verifyOnly) sessionOwners.Remove(owner);
             }
         }
 
@@ -778,7 +938,7 @@ Write-Output ('DUAL_JSON:'+(@{Value=('count='+$want.Count+';borrowed='+($borrowe
                 // and must not prevent verifying our own cleanup. Normal reads,
                 // additions and activation checks retain their competition guard.
                 string value = Execute<DualValueData>(BuildResourceScriptCore(resource, "read", null, true),
-                    15000, true, "cleanup_read.Route4").Value;
+                    20000, true, "cleanup_read.Route4").Value;
                 observed[ResourceKey(resource)] = value;
                 return value;
             }
@@ -788,12 +948,51 @@ Write-Output ('DUAL_JSON:'+(@{Value=('count='+$want.Count+';borrowed='+($borrowe
         {
             lock (sync)
             {
+                if (!TryWriteOwnership(resource, value, true))
+                    throw new InvalidOperationException("目标已被其他接口占用，未写入。");
+            }
+        }
+
+        // A product marker alone cannot distinguish a lost journal from a
+        // different active session. Report these rules, never remove them.
+        public int CountUntrackedNrpt()
+        {
+            lock (sync)
+            {
+                string script = "$ErrorActionPreference='Stop';$prefix=" + Q(OwnerPrefix) +
+                    ";$rules=@(Get-DnsClientNrptRule -ErrorAction Stop | Where-Object { ([string]$_.Comment).StartsWith($prefix) });" +
+                    "Write-Output ('DUAL_JSON:'+(@{Value=[string]$rules.Count}|ConvertTo-Json -Compress));";
+                int count;
+                if (!int.TryParse(Execute<DualValueData>(script, 20000, true, "read.Nrpt").Value,
+                    NumberStyles.None, CultureInfo.InvariantCulture, out count))
+                    throw new InvalidOperationException("无法确认未登记的 DNS 规则数量。");
+                return count;
+            }
+        }
+
+        public bool TryWriteOwnership(DualResource resource, string value, bool absentBefore)
+        {
+            lock (sync)
+            {
                 if (!IsAdministrator) throw new InvalidOperationException("双网操作需要管理员权限；不会自动提权。");
                 ValidateResource(resource); ValidateValue(resource, value);
                 if (resource.Kind == DualResourceKind.Nrpt) sessionOwners.Add(resource.Owner);
+                // One command pays a physical-identity check (two WMI queries,
+                // about 2s on this machine), a competing-route scan and a readback.
+                // A single write used to allow 20s, which a busy or tunnel-modified
+                // route table could exceed; the timeout then surfaced as
+                // worker_timeout:send and left the session pending.
                 DualValueData result = Execute<DualValueData>(BuildResourceScript(resource, "write", value), 20000, false, "write." + resource.Kind);
+                string refusal = resource.Kind == DualResourceKind.Metric4 ? "metric_concurrent_change" :
+                    resource.Kind == DualResourceKind.Route4 ? "existing_route_not_owned" : "existing_nrpt_not_claimed";
+                if (result.Value == "no_write:" + refusal)
+                {
+                    observed.Remove(ResourceKey(resource));
+                    return false;
+                }
                 if (!DualNetworkRuntime.ResourceValuesEqual(resource, result.Value, value)) throw new InvalidOperationException("写入后读回不一致，保留恢复记录。");
                 observed[ResourceKey(resource)] = result.Value;
+                return true;
             }
         }
 
@@ -942,7 +1141,7 @@ Write-Output ('DUAL_JSON:'+(@{Value=('count='+$want.Count+';borrowed='+($borrowe
                 if (operation == "write")
                 {
                     Match m = Regex.Match(value, @"^automatic=([01]);metric=(\d+)$");
-                    script.Append("$before=Read-Current;$expected=").Append(Q(expected)).Append(";if($before -cne $expected -and -not ($before -match '^automatic=1;metric=[1-9][0-9]{0,3}$' -and $expected -match '^automatic=1;metric=[1-9][0-9]{0,3}$')){throw 'metric_concurrent_change'};Set-NetIPInterface -InterfaceIndex $ix -AddressFamily IPv4 -PolicyStore ActiveStore");
+                    script.Append("$before=Read-Current;$expected=").Append(Q(expected)).Append(";if($before -cne $expected -and -not ($before -match '^automatic=1;metric=[1-9][0-9]{0,3}$' -and $expected -match '^automatic=1;metric=[1-9][0-9]{0,3}$')){").Append(RefuseBeforeWrite("metric_concurrent_change")).Append("};Set-NetIPInterface -InterfaceIndex $ix -AddressFamily IPv4 -PolicyStore ActiveStore");
                     // Supplying InterfaceMetric itself disables AutomaticMetric.
                     // Restore automatic policy without forcing its old computed
                     // number; the readback comparison already allows recalculation.
@@ -954,17 +1153,20 @@ Write-Output ('DUAL_JSON:'+(@{Value=('count='+$want.Count+';borrowed='+($borrowe
             }
             else if (resource.Kind == DualResourceKind.Route4)
             {
+                if (operation == "write") script.Append("$beforeWrite=$true;\n");
                 script.Append("$destination=").Append(Q(resource.Destination)).Append(";$next=").Append(Q(resource.NextHop)).Append(";\n")
-                    .Append("function Read-Routes { return @(Get-NetRoute -AddressFamily IPv4 -InterfaceIndex $ix -DestinationPrefix $destination -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -eq $destination -and $_.NextHop -eq $next }) };\n");
-                // A pure read needs one final observation. Mutations still read
-                // before and after the write; never cache across commands.
-                if (operation != "read") script.Append("$r=@(Read-Routes);if($r.Count -gt 1){throw 'ambiguous_exact_route'};\n");
+                    .Append("function Read-Routes { $rows=@(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop | Where-Object { $_.DestinationPrefix -eq $destination });\n");
+                // No destination may exist before creation. The readback still
+                // requires an exact tuple and rejects every competing path.
+                if (operation == "write") script.Append("if($beforeWrite){return @($rows)};\n");
                 if (operation != "remove" && !cleanupRead)
-                    script.Append("$competing=@(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix $destination -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -eq $destination -and ($_.InterfaceIndex -ne $ix -or $_.NextHop -ne $next) });if($competing.Count -gt 0){throw 'conflicting_destination_route'};\n");
+                    script.Append("if(@($rows|Where-Object {$_.InterfaceIndex -ne $ix -or $_.NextHop -ne $next}).Count -gt 0){throw 'conflicting_destination_route'};\n");
+                script.Append("return @($rows|Where-Object { $_.InterfaceIndex -eq $ix -and $_.NextHop -eq $next }) };\n");
+                if (operation == "remove") script.Append("$r=@(Read-Routes);if($r.Count -gt 1){throw 'ambiguous_exact_route'};\n");
                 if (operation == "write")
                 {
                     string metric = value.Substring("metric=".Length);
-                    script.Append("if($r.Count -gt 0){throw 'existing_route_not_owned'}else{New-NetRoute -AddressFamily IPv4 -InterfaceIndex $ix -DestinationPrefix $destination -NextHop $next -RouteMetric ")
+                    script.Append("$r=@(Read-Routes);$beforeWrite=$false;if($r.Count -gt 0){").Append(RefuseBeforeWrite("existing_route_not_owned")).Append("}else{New-NetRoute -AddressFamily IPv4 -InterfaceIndex $ix -DestinationPrefix $destination -NextHop $next -RouteMetric ")
                         .Append(metric).Append(" -PolicyStore ActiveStore -ErrorAction Stop | Out-Null};\n");
                 }
                 else if (operation == "remove")
@@ -975,7 +1177,7 @@ Write-Output ('DUAL_JSON:'+(@{Value=('count='+$want.Count+';borrowed='+($borrowe
             {
                 script.Append("$ns=").Append(Q(resource.Namespace.ToLowerInvariant())).Append(";$owner=").Append(Q(resource.Owner)).Append(";\n")
                     .Append("function Read-Nrpt { return @(Get-DnsClientNrptRule -ErrorAction Stop | Where-Object { @($_.Namespace) -icontains $ns }) };\n");
-                if (operation != "read") script.Append("$r=@(Read-Nrpt);if($r.Count -gt 1){throw 'ambiguous_nrpt_namespace'};\n");
+                if (operation == "remove") script.Append("$r=@(Read-Nrpt);if($r.Count -gt 1){throw 'ambiguous_nrpt_namespace'};\n");
                 if (operation == "write")
                 {
                     foreach (string role in new[] { CorporateAdapterId, InternetAdapterId })
@@ -983,7 +1185,7 @@ Write-Output ('DUAL_JSON:'+(@{Value=('count='+$want.Count+';borrowed='+($borrowe
                         if (TryGuid(role) == null) throw new InvalidOperationException("写入 DNS 策略前必须确认两个物理接口。");
                         script.Append(ConnectedRoleGuard(role));
                     }
-                    script.Append("if($r.Count -gt 0){throw 'existing_nrpt_not_claimed'};Add-DnsClientNrptRule -Namespace $ns -NameServers '127.0.0.1' -Comment $owner -DisplayName $owner -ErrorAction Stop | Out-Null;\n");
+                    script.Append("$r=@(Read-Nrpt);if($r.Count -gt 0){").Append(RefuseBeforeWrite("existing_nrpt_not_claimed")).Append("};Add-DnsClientNrptRule -Namespace $ns -NameServers '127.0.0.1' -Comment $owner -DisplayName $owner -ErrorAction Stop | Out-Null;\n");
                 }
                 else if (operation == "remove")
                     script.Append("if($r.Count -eq 1){if(").Append(Q(expected)).Append(" -cne ('server=127.0.0.1;owner='+$owner) -or $r[0].Comment -cne $owner -or @($r[0].Namespace).Count -ne 1 -or [string]$r[0].NameServers -ne '127.0.0.1'){throw 'nrpt_ownership_conflict'};Remove-DnsClientNrptRule -Name $r[0].Name -Force -ErrorAction Stop};\n");
@@ -1150,7 +1352,20 @@ Write-Output ('DUAL_JSON:'+(@{Adapters=$items;Defaults=$defaults;SystemProxyActi
                 FileInfo info = new FileInfo(path); if (info.Length < 2 || info.Length > 4 * 1024 * 1024) throw new InvalidDataException("双网恢复记录大小异常。");
                 try
                 {
-                    DualJournalDocument document = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024, RecursionLimit = 32 }.Deserialize<DualJournalDocument>(File.ReadAllText(path, Encoding.UTF8));
+                    byte[] source;
+                    using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    {
+                        if (input.Length < 2 || input.Length > 4 * 1024 * 1024) throw new InvalidDataException("恢复记录大小异常。");
+                        source = new byte[(int)input.Length];
+                        int offset = 0, read;
+                        while (offset < source.Length && (read = input.Read(source, offset, source.Length - offset)) > 0) offset += read;
+                        if (offset != source.Length) throw new EndOfStreamException();
+                    }
+                    string json;
+                    using (var reader = new StreamReader(new MemoryStream(source, false), Encoding.UTF8, true))
+                        json = reader.ReadToEnd();
+                    DualJournalDocument document = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024, RecursionLimit = 32 }.Deserialize<DualJournalDocument>(json);
+                    if (document != null) document.LoadedBytesSha256 = ArchiveDigest(source);
                     Validate(document); return document;
                 }
                 catch (Exception error) { throw new InvalidDataException("双网恢复记录损坏；保留原文件并停止自动操作。", error); }

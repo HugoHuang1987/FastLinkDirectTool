@@ -27,6 +27,7 @@ namespace FastLinkDirectTool.Modes
         public long Generation { get; set; }
         public DateTime ReviewedUtc { get; set; }
         public string JournalFingerprint { get; set; }
+        public string JournalBytesSha256 { get; set; }
         public List<DualReconciliationEntry> Entries { get; set; }
         public DualReconciliationReport() { Entries = new List<DualReconciliationEntry>(); }
     }
@@ -41,12 +42,55 @@ namespace FastLinkDirectTool.Modes
 
     public static class DualJournalFingerprint
     {
+        // The framework's reflection cache can reorder JSON properties after
+        // GC. Hash the typed values in an explicit order, not serialized JSON.
+        // This is an in-memory comparison format. The stored journal stays JSON.
+        // Preserve list order, null vs empty and lengths. The regression test
+        // checks the member inventory so new fields cannot silently be omitted.
+        private static void Text(BinaryWriter writer, string value)
+        {
+            writer.Write(value != null);
+            if (value != null) writer.Write(value);
+        }
+
         public static string Compute(DualJournalDocument document)
         {
             if (document == null) throw new ArgumentNullException("document");
-            byte[] bytes = Encoding.UTF8.GetBytes(Serializer().Serialize(document));
             using (SHA256 hash = SHA256.Create())
-                return BitConverter.ToString(hash.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
+            using (var output = new CryptoStream(Stream.Null, hash, CryptoStreamMode.Write))
+            using (var writer = new BinaryWriter(output, new UTF8Encoding(false, true), true))
+            {
+                writer.Write("FastLink.DualJournal.v1");
+                writer.Write(document.Version);
+                Text(writer, document.Scope);
+                Text(writer, document.Owner);
+                writer.Write(document.Generation);
+                Text(writer, document.Phase);
+                writer.Write(document.Entries == null ? -1 : document.Entries.Count);
+                if (document.Entries != null) foreach (DualJournalEntry entry in document.Entries)
+                {
+                    writer.Write(entry != null);
+                    if (entry == null) continue;
+                    var resource = entry.Resource;
+                    writer.Write(resource != null);
+                    if (resource != null)
+                    {
+                        writer.Write((int)resource.Kind);
+                        Text(writer, resource.InterfaceId);
+                        Text(writer, resource.Destination);
+                        Text(writer, resource.NextHop);
+                        Text(writer, resource.Namespace);
+                        Text(writer, resource.Owner);
+                    }
+                    Text(writer, entry.Before);
+                    Text(writer, entry.After);
+                    writer.Write(entry.Applied);
+                    writer.Write(entry.Restored);
+                }
+                writer.Flush();
+                output.FlushFinalBlock();
+                return BitConverter.ToString(hash.Hash).Replace("-", "").ToLowerInvariant();
+            }
         }
         internal static JavaScriptSerializer Serializer()
         { return new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024, RecursionLimit = 32 }; }
@@ -65,6 +109,12 @@ namespace FastLinkDirectTool.Modes
         private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass,
             IntPtr information, uint size);
 
+        private static string ArchiveDigest(byte[] bytes)
+        {
+            using (var sha = SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "");
+        }
+
         public string ArchiveVerified(DualJournalDocument expected, DualReconciliationReport evidence)
         {
             lock (sync)
@@ -72,6 +122,7 @@ namespace FastLinkDirectTool.Modes
                 Validate(expected); CheckPath();
                 string fingerprint = DualJournalFingerprint.Compute(expected);
                 if (evidence == null || !evidence.CanArchive || !evidence.HasJournal ||
+                    string.IsNullOrEmpty(expected.LoadedBytesSha256) || evidence.JournalBytesSha256 != expected.LoadedBytesSha256 ||
                     evidence.JournalFingerprint != fingerprint || evidence.Owner != expected.Owner ||
                     evidence.Scope != expected.Scope || evidence.Generation != expected.Generation ||
                     evidence.Entries == null || evidence.Entries.Count != expected.Entries.Count)
@@ -86,6 +137,10 @@ namespace FastLinkDirectTool.Modes
                         int count = 0, read;
                         while (count < original.Length && (read = stream.Read(original, count, original.Length - count)) > 0) count += read;
                         if (count != original.Length) throw new EndOfStreamException("恢复记录读取不完整。");
+                        // Compare exact file bytes *under the rename handle*. A future
+                        // schema may carry data not represented by this client's model.
+                        if (ArchiveDigest(original) != evidence.JournalBytesSha256)
+                            throw new InvalidDataException("原恢复文件的内容已经变化，保留该文件。");
                         string json = Encoding.UTF8.GetString(original).TrimStart('\ufeff');
                         DualJournalDocument current = DualJournalFingerprint.Serializer().Deserialize<DualJournalDocument>(json);
                         Validate(current);

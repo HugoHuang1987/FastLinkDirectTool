@@ -263,6 +263,79 @@ namespace FastLinkDirectTool.Tests
                     Console.WriteLine("CLEANUP_ROUTE_PAUSE_TESTS_OK " + passed);
                     return 0;
                 }
+                Test("legacy startup requires positive evidence of an ordinary launch", delegate
+                {
+                    string path = Path.Combine(Path.GetTempPath(), "fastlink-profile-" + Guid.NewGuid().ToString("N") + ".json");
+                    try
+                    {
+                        Assert(!LegacyStartupGate.Defer(false, false, path), "Legacy-only startup blocked");
+                        Assert(LegacyStartupGate.Defer(true, false, path), "First show request was active");
+                        Assert(LegacyStartupGate.Defer(false, true, path), "Network window was active");
+                        File.WriteAllText(path, "{\"Mode\":2,\"Rules\":[]}");
+                        Assert(!LegacyStartupGate.Defer(false, false, path), "Mode two draft changed old login");
+                        File.WriteAllText(path, "{\"Mode\":3,\"Rules\":[]}");
+                        Assert(LegacyStartupGate.Defer(false, false, path), "Saved mode three not protected");
+                        using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                            Assert(LegacyStartupGate.Defer(false, false, path), "Locked data enabled automatic cleanup");
+                        foreach (string fragment in new[] { "{}", "{\"Rules\":[]}", "{\"Mode\":2}", "{\"Mode\":\"2\",\"Rules\":[]}" })
+                        {
+                            File.WriteAllText(path, fragment);
+                            Assert(LegacyStartupGate.Defer(false, false, path), "Incomplete profile silently selected mode two");
+                        }
+                        File.WriteAllText(path, "{");
+                        Assert(LegacyStartupGate.Defer(false, false, path), "Broken profile treated as missing");
+                        Assert(File.ReadAllText(path) == "{", "Reader rewrote profile");
+                    }
+                    finally { if (File.Exists(path)) File.Delete(path); }
+                });
+                Test("view-only startup and exit never initialize legacy networking", delegate
+                {
+                    var gate = new LegacyStartupGate();
+                    int writes = 0;
+                    gate.Initialize(true, delegate { return false; }, delegate { writes++; });
+                    Assert(writes == 0 && !gate.Initialized && !gate.NeedsCleanup(false, false), "Passive lifecycle ran cleanup");
+                    Assert(gate.NeedsCleanup(false, true) && gate.NeedsCleanup(true, false), "Active cleanup lost");
+                    gate.Initialize(false, delegate { return false; }, delegate { writes++; });
+                    gate.Initialize(false, delegate { return false; }, delegate { writes++; });
+                    Assert(writes == 1 && gate.Initialized && gate.NeedsCleanup(false, false), "Manual mode one initialization not one-shot");
+                });
+                Test("already initialized mode one rechecks dual ownership before re-enable", delegate
+                {
+                    var gate = new LegacyStartupGate();
+                    int writes = 0;
+                    gate.Initialize(false, delegate { return false; }, delegate { writes++; });
+                    bool blocked = false;
+                    try { gate.Initialize(false, delegate { return true; }, delegate { writes++; }); }
+                    catch (InvalidOperationException) { blocked = true; }
+                    Assert(blocked && writes == 1 && gate.Initialized, "Old initialization bypassed fresh journal");
+                });
+                Test("new journal blocks deferred initialization and failure stays uninitialized", delegate
+                {
+                    var gate = new LegacyStartupGate();
+                    int writes = 0;
+                    bool blocked = false;
+                    try { gate.Initialize(false, delegate { return true; }, delegate { writes++; }); }
+                    catch (InvalidOperationException) { blocked = true; }
+                    Assert(blocked && !gate.Initialized && writes == 0, "New pending journal ignored");
+                    bool failed = false;
+                    try { gate.Initialize(false, delegate { return false; }, delegate { throw new IOException(); }); }
+                    catch (IOException) { failed = true; }
+                    Assert(failed && !gate.Initialized && gate.NeedsCleanup(false, true), "Failed cleanup mistaken for success");
+                });
+                Test("startup request is cancelled, never queued past recovery", delegate
+                {
+                    bool start = true;
+                    Assert(!Program.ConsumeLaunchRequest(ref start, true) && !start, "Pending startup not discarded");
+                    Assert(!Program.ConsumeLaunchRequest(ref start, false), "Stale startup replayed");
+                    bool arm = true;
+                    Assert(Program.ConsumeLaunchRequest(ref arm, false) && !arm, "Clean request not consumed once");
+                    Assert(!Program.ConsumeLaunchRequest(ref arm, false), "Preparation repeated");
+                });
+                Test("no process-wide orphan DNS remover", delegate
+                {
+                    Assert(typeof(Program).GetMethod("EmergencyDnsFallback", BindingFlags.Static | BindingFlags.NonPublic) == null,
+                        "Unscoped exit sweep present");
+                });
                 Test("null command result rejected", delegate { Reject(null); });
                 Test("timeout rejected even with success marker", delegate { Reject(Result(0, true, RemovedMarker)); });
                 Test("nonzero exit rejected even with success marker", delegate { Reject(Result(1, false, RemovedMarker)); });

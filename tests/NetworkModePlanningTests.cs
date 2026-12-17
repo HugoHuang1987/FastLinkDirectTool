@@ -82,7 +82,7 @@ namespace FastLinkDirectTool.Tests
             Assert(plan.CanSimulate && plan.Status == "ReadyForSimulation", "valid fixture blocked: " + string.Join(";", plan.Blockers));
             Assert(plan.Blockers.Count == 0 && plan.Warnings.Count > 0, "simulation must disclose its limits");
             Assert(plan.Intents.Count > 0, "valid dual network has no plan");
-            Assert(plan.Intents.Count(i => i.Kind == "ProtectInternetDefault") == 1, "external default not protected exactly once");
+            Assert(plan.Intents.Count(i => i.Kind == "ProtectInternetDefault" || i.Kind == "CorporateDefaultExit") == 1, "expected exactly one default");
             Assert(plan.Intents.Where(i => i.Kind.StartsWith("Corporate", StringComparison.Ordinal)).All(i => i.InterfaceId == CorporateId), "corporate intentions crossed interfaces");
             Assert(plan.Intents.Where(i => i.Kind.StartsWith("Internet", StringComparison.Ordinal) || i.Kind == "ProtectInternetDefault").All(i => i.InterfaceId == InternetId), "internet intentions crossed interfaces");
             Assert(!plan.Intents.Any(i => i.Kind.IndexOf("Delete", StringComparison.OrdinalIgnoreCase) >= 0 || i.Kind.IndexOf("Restart", StringComparison.OrdinalIgnoreCase) >= 0), "planner proposed deletion or restart");
@@ -102,6 +102,7 @@ namespace FastLinkDirectTool.Tests
                 snapshot.SystemProxyActive.ToString(), snapshot.TunnelActive.ToString(), snapshot.CleanupPending.ToString(),
                 snapshot.OtherDnsPolicyPresent.ToString(), snapshot.CorporateAdmissionVerified.ToString(),
                 snapshot.DualConnectionAllowed.ToString(), snapshot.InternetReachabilityVerified.ToString(),
+                snapshot.DefaultExitVerified.ToString(),
                 snapshot.ExternalDefaultPreferred.ToString(), snapshot.Ipv6SafetyVerified.ToString(), snapshot.StableSeconds.ToString(CultureInfo.InvariantCulture)
             };
             values.AddRange(request.Rules.Select(r => r.Pattern + "|" + r.Target));
@@ -136,12 +137,54 @@ namespace FastLinkDirectTool.Tests
                 Assert(plan.Intents.Any(i => i.Kind == "CorporateCidrRoute" && i.Destination == "10.20.0.0/24"), "explicit CIDR missing");
                 Assert(!plan.Intents.Any(i => i.Destination == "10.0.0.0/8" || i.Destination == "172.16.0.0/12" || i.Destination == "192.168.0.0/16"), "private routes broadened implicitly");
             });
-            Test("reverse mode uses explicit roles not Wi-Fi preference", delegate
+            Test("mode three requires corporate Wi-Fi as sole default for unlisted IPv4", delegate
+            {
+                ModeRequest r = Request(); r.Mode = WorkMode.WifiCorporateWiredInternet;
+                NetworkSnapshot s = Snapshot();
+                s.Adapters[0].Kind = LinkKind.Wifi; s.Adapters[1].Kind = LinkKind.Ethernet;
+                s.DefaultExitVerified = true; s.ExternalDefaultPreferred = false;
+                ModePlan plan = NetworkModePlanner.Build(r, s); Ready(plan);
+                Assert(plan.Intents.Single(i => i.Destination == "0.0.0.0/0").InterfaceId == CorporateId, "wrong default intent");
+                Assert(plan.Intents.Any(i => i.Kind == "InternetDnsHostRoute" && i.InterfaceId == InternetId), "missing wired DNS path");
+                Assert(!plan.Intents.Any(i => i.Kind == "InternetDnsFallback"), "incorrect Internet fallback");
+                Routed(ContextDecision(r, s, "ordinary.example.test", "203.0.113.80"), RuleTarget.Corporate);
+                Routed(ContextDecision(r, s, "cdn.notes.example.test", "203.0.113.80"), RuleTarget.Internet);
+            });
+            Test("mode three rejects wrong missing and contradictory default evidence", delegate
+            {
+                ModeRequest r = Request(); r.Mode = WorkMode.WifiCorporateWiredInternet;
+                NetworkSnapshot s = Snapshot();
+                s.Adapters[0].Kind = LinkKind.Wifi; s.Adapters[1].Kind = LinkKind.Ethernet;
+                foreach (bool external in new[] { true, false })
+                foreach (bool corporate in new[] { true, false })
+                {
+                    s.ExternalDefaultPreferred = external; s.DefaultExitVerified = corporate;
+                    if (corporate && !external) continue;
+                    string before = State(r, s);
+                    Blocked(NetworkModePlanner.Build(r, s));
+                    Rejected(ContextDecision(r, s, "portal.corp.example.test", "10.20.0.50"));
+                    Assert(before == State(r, s), "default check changed input");
+                }
+            });
+            Test("mode three allows preparation before the metric change but still requires wired reachability", delegate
+            {
+                ModeRequest r = Request(); r.Mode = WorkMode.WifiCorporateWiredInternet;
+                NetworkSnapshot s = Snapshot();
+                s.Adapters[0].Kind = LinkKind.Wifi; s.Adapters[1].Kind = LinkKind.Ethernet;
+                string before = State(r, s);
+                ModePlan p = NetworkModePlanner.BuildPreparation(r, s);
+                Assert(p.CanSimulate && p.Status == "ReadyForPreparation", "old default prevented preparation");
+                Assert(before == State(r, s), "preparation forged default proof");
+                Blocked(NetworkModePlanner.Build(r, s));
+                s.InternetReachabilityVerified = false; Blocked(NetworkModePlanner.BuildPreparation(r, s));
+            });
+            Test("mode two retains legacy default proof handling", delegate
             {
                 ModeRequest r = Request(); NetworkSnapshot s = Snapshot();
-                r.Mode = WorkMode.WifiCorporateWiredInternet;
-                s.Adapters[0].Kind = LinkKind.Wifi; s.Adapters[1].Kind = LinkKind.Ethernet;
                 Ready(NetworkModePlanner.Build(r, s));
+                s.ExternalDefaultPreferred = false; s.DefaultExitVerified = true;
+                Ready(NetworkModePlanner.Build(r, s));
+                s.DefaultExitVerified = false; Blocked(NetworkModePlanner.Build(r, s));
             });
             foreach (WorkMode mode in new[] { WorkMode.Normal, WorkMode.FastLinkSplit })
             {
@@ -246,6 +289,7 @@ namespace FastLinkDirectTool.Tests
             {
                 ModeRequest r = Request(); r.Mode = WorkMode.WifiCorporateWiredInternet;
                 NetworkSnapshot s = Snapshot(); s.Adapters[0].Kind = LinkKind.Wifi; s.Adapters[1].Kind = LinkKind.Ethernet;
+                s.DefaultExitVerified = true; s.ExternalDefaultPreferred = false;
                 s.Adapters[1].HasIpv6Default = true; s.Adapters[1].Ipv6RouteSignature = "::/0|fe80::1|256|25";
                 string before = State(r, s); ModePlan p = NetworkModePlanner.Build(r, s); Ready(p);
                 Assert(!s.Ipv6SafetyVerified && before == State(r, s), "planner mutated or relied on boolean confirmation");
@@ -377,6 +421,7 @@ namespace FastLinkDirectTool.Tests
             {
                 ModeRequest r = Request(); NetworkSnapshot s = Snapshot(); Ready(NetworkModePlanner.Build(r, s));
                 r.Mode = WorkMode.WifiCorporateWiredInternet; s.Adapters[0].Kind = LinkKind.Wifi; s.Adapters[1].Kind = LinkKind.Ethernet;
+                s.DefaultExitVerified = true; s.ExternalDefaultPreferred = false;
                 s.CleanupPending = true; Blocked(NetworkModePlanner.Build(r, s));
                 s.CleanupPending = false; s.StableSeconds = 0; Blocked(NetworkModePlanner.Build(r, s));
                 s.StableSeconds = 8; Ready(NetworkModePlanner.Build(r, s));
@@ -546,6 +591,7 @@ namespace FastLinkDirectTool.Tests
             {
                 ModeRequest r = Request(); NetworkSnapshot s = Snapshot(); r.Mode = WorkMode.WifiCorporateWiredInternet;
                 s.Adapters[0].Kind = LinkKind.Wifi; s.Adapters[1].Kind = LinkKind.Ethernet;
+                s.DefaultExitVerified = true; s.ExternalDefaultPreferred = false;
                 Routed(ContextDecision(r, s, "portal.corp.example.test", "10.20.0.50"), RuleTarget.Corporate);
             });
             Test("unsafe literal host rejected without relying on DNS answer", delegate

@@ -86,8 +86,105 @@ namespace FastLinkDirectTool.Tests
         { return new DualResource { Kind=DualResourceKind.Route4, InterfaceId=Corp, NextHop=next, Destination=destination }; }
         private static DualResource Nrpt() { return new DualResource { Kind=DualResourceKind.Nrpt, Namespace=".corp.example.test", Owner=Owner }; }
 
+        private static DualRouteSpec[] BatchRoutes()
+        {
+            return new[] {
+                new DualRouteSpec { InterfaceId = Corp, Destination = "10.20.0.50/32", NextHop = "192.0.2.1", Metric = 1 },
+                new DualRouteSpec { InterfaceId = Corp, Destination = "192.0.2.81/32", NextHop = "0.0.0.0", Metric = 1 }
+            };
+        }
+
+        private static DualJournalEntry BatchEntry(DualResource resource, bool applied)
+        {
+            resource.Owner = Owner;
+            return new DualJournalEntry { Resource = resource, Applied = applied, After = resource.Kind == DualResourceKind.Route4
+                ? "metric=1" : "server=127.0.0.1;owner=" + Owner };
+        }
+
         private static void PlatformTests()
         {
+            Test("batch creation receipts are ordered complete and scoped to a single call", delegate
+            {
+                Fake f = new Fake(); f.Capture(); var specs = BatchRoutes();
+                f.Results.Enqueue(Value("BC")); var a = f.Platform.WriteRouteBatch(specs);
+                f.Results.Enqueue(Value("CB")); var b = f.Platform.WriteRouteBatch(specs);
+                Assert(!a[specs[0].Destination] && a[specs[1].Destination] && b[specs[0].Destination] && !b[specs[1].Destination],
+                    "borrowed state leaked");
+                foreach (string bad in new[] { "", "C", "CX", "CCC" })
+                { f.Results.Enqueue(Value(bad)); Throws(delegate { f.Platform.WriteRouteBatch(specs); }); }
+                int commands = f.Commands.Count;
+                Throws(delegate { f.Platform.WriteRouteBatch(new[] { specs[0], specs[0] }); });
+                specs[1].Destination = "203.0.113.1/32";
+                Throws(delegate { f.Platform.WriteRouteBatch(specs); });
+                Assert(f.Commands.Count == commands, "bad on-link or duplicate destination reached worker");
+            });
+            Test("batch verification has no mutation and setup rechecks each physical adapter once", delegate
+            {
+                Fake f = new Fake(); f.Capture(); var specs = BatchRoutes();
+                f.Results.Enqueue(Value("count=2")); f.Platform.VerifyRouteBatch(specs);
+                string script = f.Commands.Last();
+                Assert(!script.Contains("New-NetRoute") && !script.Contains("Remove-NetRoute") &&
+                    script.Split(new[]{"physical_identity_unverified"},StringSplitOptions.None).Length == 2 &&
+                    script.Contains("interface_address_changed") && script.Contains("interface_dns_changed") &&
+                    script.Contains("interface_gateway_changed"), "identity or read-only verification failed");
+            });
+            Test("NRPT 79-name plan bounds commands and checks all rules before and after chunks", delegate
+            {
+                Fake f = new Fake(); f.Capture();
+                var spaces = Enumerable.Range(0,79).Select(i => "mock" + i + ".example.test").ToList();
+                foreach (int n in new[] {79,24,24,24,7,79}) f.Results.Enqueue(Value("count=" + n));
+                f.Platform.WriteNrptBatch(spaces, Owner);
+                Assert(f.Commands.Count == 7 && !f.Commands[1].Contains("Add-Dns") && !f.Commands.Last().Contains("Add-Dns"),
+                    "missing global preflight or readback");
+                foreach (string script in f.Commands.Skip(2).Take(4))
+                    Assert(script.Split(new[]{"Get-DnsClientNrptRule"},StringSplitOptions.None).Length == 3 &&
+                        script.Contains("interface_gateway_changed") && !script.Contains("Remove-Dns"), "per-name enumeration or blind rollback");
+            });
+            Test("only an explicit conflict before the first write may withdraw a batch", delegate
+            {
+                foreach (string phase in new[] { "route", "global", "first", "later", "unknown" })
+                {
+                    Fake f = new Fake(); f.Capture();
+                    bool known = false, failed = false;
+                    try
+                    {
+                        if (phase == "route")
+                        {
+                            f.Results.Enqueue(Value("no_write:route_batch_conflict"));
+                            f.Platform.WriteRouteBatch(BatchRoutes());
+                        }
+                        else
+                        {
+                            if (phase != "global") f.Results.Enqueue(Value("count=25"));
+                            if (phase == "later") f.Results.Enqueue(Value("count=24"));
+                            f.Results.Enqueue(Value(phase == "unknown" ? "no_write:other" : "no_write:nrpt_ownership_conflict"));
+                            f.Platform.WriteNrptBatch(Enumerable.Range(1,25).Select(i=>"mock"+i+".example.test").ToList(), Owner);
+                        }
+                    }
+                    catch (DualNoWriteConflictException) { failed = known = true; }
+                    catch (InvalidOperationException) { failed = true; }
+                    Assert(failed && known == (phase != "later" && phase != "unknown"), "incorrect conflict classification " + phase);
+                }
+            });
+            Test("single write refusal only accepts the matching zero-write receipt", delegate
+            {
+                Fake f = new Fake(); f.Capture();
+                var route = Route("192.0.2.1", "10.20.0.50/32");
+                f.Results.Enqueue(Value(null)); f.Platform.Read(route);
+                f.Results.Enqueue(Value("no_write:existing_route_not_owned"));
+                Assert(!f.Platform.TryWriteOwnership(route,"metric=1",true),"route conflict promoted");
+                f.Results.Enqueue(Value(null)); f.Platform.Read(route);
+                f.Results.Enqueue(Value("no_write:existing_nrpt_not_claimed"));
+                Throws(delegate { f.Platform.TryWriteOwnership(route,"metric=1",true); });
+            });
+            Test("cleanup requires correct owner and read-only orphan detection never deletes", delegate
+            {
+                Fake f = new Fake(); f.Capture(); var e = BatchEntry(Nrpt(), true); e.Resource.Owner += "1";
+                Throws(delegate { f.Platform.CleanupBatch(new[]{e},Owner,false); });
+                f.Results.Enqueue(Value("2"));
+                Assert(f.Platform.CountUntrackedNrpt() == 2 && f.Commands.Count == 2 && !f.Commands.Last().Contains("Remove-"),
+                    "unproven owner or orphan deletion");
+            });
             Test("worker recovery requires explicit paused session and injected runners never reach real worker", delegate
             {
                 int recoveries=0;
@@ -630,7 +727,7 @@ namespace FastLinkDirectTool.Tests
                 f.Results.Enqueue(Value("metric=1"));Assert(f.Platform.ReadForCleanup(r)=="metric=1","cleanup value lost");
                 string s=f.Commands.Last();
                 Assert(s.Contains("interface_identity_changed")&&s.Contains("physical_identity_unverified")&&s.Contains("ambiguous_exact_route"),"cleanup identity/ambiguity guard weakened");
-                Assert(s.Contains("-InterfaceIndex $ix")&&s.Contains("$_.DestinationPrefix -eq $destination -and $_.NextHop -eq $next"),"cleanup did not pin exact tuple");
+                Assert(s.Contains("$_.DestinationPrefix -eq $destination")&&s.Contains("$_.InterfaceIndex -eq $ix -and $_.NextHop -eq $next")&&s.Contains("Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop"),"cleanup did not pin exact tuple");
                 Assert(!s.Contains("conflicting_destination_route")&&!s.Contains("New-NetRoute")&&!s.Contains("Remove-NetRoute")&&!s.Contains("Set-Net"),"cleanup read mutated or rejected unrelated route");
                 f.Results.Enqueue(Value(null));f.Platform.Remove(r);string remove=f.Commands.Last();
                 Assert(remove.Contains("route_concurrent_change")&&remove.Contains("$r[0] | Remove-NetRoute")&&remove.Contains("'metric=1'"),"remove lost observed metric or exact object");
@@ -721,8 +818,131 @@ function Set-NetIPInterface {throw 'mock_unexpected_metric'}
 ";
         }
 
+        private static string MockBatchEnvironment()
+        {
+            // No Windows network cmdlet can be reached by these generated scripts.
+            return MockRouteEnvironment(true) + @"
+$mockState.Routes=@($mockState.Routes | Where-Object InterfaceIndex -ne 30);
+$mockState.Routes+=@([pscustomobject]@{InterfaceIndex=20;DestinationPrefix='0.0.0.0/0';NextHop='198.51.100.1';RouteMetric=5});
+$mockState.Rules=@();
+function Get-NetAdapter {[CmdletBinding()]param([switch]$Physical)
+ [pscustomobject]@{InterfaceGuid=[guid]'11111111-1111-1111-1111-111111111111';ifIndex=10;Status='Up'}
+ [pscustomobject]@{InterfaceGuid=[guid]'22222222-2222-2222-2222-222222222222';ifIndex=20;Status='Up'}}
+function Get-CimInstance {[CmdletBinding()]param($ClassName,$Filter)
+ [pscustomobject]@{GUID='{11111111-1111-1111-1111-111111111111}';InterfaceIndex=10}
+ [pscustomobject]@{GUID='{22222222-2222-2222-2222-222222222222}';InterfaceIndex=20}}
+function Get-NetRoute {[CmdletBinding()]param($AddressFamily,$InterfaceIndex,$PolicyStore,$DestinationPrefix)
+ foreach($row in $mockState.Routes){
+  if($InterfaceIndex -and $row.InterfaceIndex -ne $InterfaceIndex){continue}
+  if($DestinationPrefix -and $row.DestinationPrefix -ne $DestinationPrefix){continue}
+  $row
+ }}
+function Get-NetIPAddress {[CmdletBinding()]param($InterfaceIndex,$AddressFamily,$PolicyStore)
+ $ip=if($InterfaceIndex -eq 10){'192.0.2.20'}else{'198.51.100.20'}
+ [pscustomobject]@{IPAddress=$ip;PrefixLength=24;AddressState='Preferred'}}
+function Get-DnsClientServerAddress {[CmdletBinding()]param($InterfaceIndex,$AddressFamily)
+ $dns=if($InterfaceIndex -eq 10){'192.0.2.53'}else{'203.0.113.53'}
+ [pscustomobject]@{ServerAddresses=@($dns)}}
+function New-NetRoute {[CmdletBinding()]param($AddressFamily,$InterfaceIndex,$DestinationPrefix,$NextHop,$RouteMetric,$PolicyStore)
+ $mockState.Routes+=@([pscustomobject]@{InterfaceIndex=$InterfaceIndex;DestinationPrefix=$DestinationPrefix;NextHop=$NextHop;RouteMetric=$RouteMetric})
+}
+function Get-DnsClientNrptRule {[CmdletBinding()]param($Name)
+ foreach($row in $mockState.Rules){if(-not $Name -or $row.Name -ceq $Name){$row}}
+}
+function Add-DnsClientNrptRule {[CmdletBinding()]param($Namespace,$NameServers,$Comment,$DisplayName)
+ $mockState.Rules+=@([pscustomobject]@{Name='mock';Namespace=@($Namespace);NameServers=@($NameServers);Comment=$Comment;DisplayName=$DisplayName})
+}
+function Remove-DnsClientNrptRule {[CmdletBinding()]param($Name,[switch]$Force)
+ if($Name -cne 'mock'){throw 'mock_foreign_delete'}
+ $mockState.Rules=@()
+}
+";
+        }
+
         private static void WorkerTests()
         {
+            Test("mocked batch borrows exact gateway creates on-link and rejects metric hop and competing path", delegate
+            {
+                Fake f=new Fake();f.Capture();string script=f.Platform.DebugBuildRouteBatchScript(BatchRoutes());
+                using (var worker = new DualPowerShellWorker())
+                {
+                    DualCommandResult ok=worker.Execute(MockBatchEnvironment()+script,10000);
+                    Assert(ok.ExitCode==0 && ok.Output.Contains("\"Value\":\"BC\""),"batch receipt: "+ok.ErrorCode);
+                    foreach(string change in new[]{"$mockState.Routes[0].RouteMetric=9;", "$mockState.Routes[0].NextHop='0.0.0.0';",
+                        "$mockState.Routes+=@($mockState.Routes[0]);"})
+                    {
+                        var conflict = worker.Execute(MockBatchEnvironment()+change+"function New-NetRoute {throw 'unexpected_write'};"+script,10000);
+                        Assert(conflict.ExitCode==0 && conflict.Output.Contains("no_write:route_batch_conflict"),"batch conflict accepted");
+                    }
+                }
+            });
+            Test("mocked recovery preflight rejects competing changed or reappearing dependencies and performs no write", delegate
+            {
+                Fake f=new Fake();f.Capture();var route=BatchEntry(Route("192.0.2.1","10.20.0.50/32"),true);
+                f.Results.Enqueue(Value("count=1"));f.Platform.VerifyRecoveryBatch(new[]{route},Owner);string exact=f.Commands.Last();
+                route.Restored=true;
+                f.Results.Enqueue(Value("count=1"));f.Platform.VerifyRecoveryBatch(new[]{route},Owner);string restored=f.Commands.Last();
+                var dns=BatchEntry(Nrpt(),true);dns.Restored=true;
+                f.Results.Enqueue(Value("count=1"));f.Platform.VerifyRecoveryBatch(new[]{dns},Owner);string checkDns=f.Commands.Last();
+                f.Results.Enqueue(Value("count=1"));f.Platform.WriteNrptBatch(new[]{dns.Resource.Namespace},Owner);string add=f.Commands.Last();
+                foreach(string script in new[]{exact,restored,checkDns})
+                    Assert(!script.Contains("Remove-") && !script.Contains("Add-Dns") && !script.Contains("New-Net"), "preflight mutated");
+                using(var worker=new DualPowerShellWorker())
+                {
+                    Assert(worker.Execute(MockBatchEnvironment()+exact,10000).ExitCode==0,"owned route rejected");
+                    Assert(worker.Execute(MockRouteEnvironment(true)+exact,10000).ExitCode!=0,"foreign competitor ignored");
+                    Assert(worker.Execute(MockBatchEnvironment()+restored,10000).ExitCode!=0,"reappearing route accepted");
+                    Assert(worker.Execute(MockBatchEnvironment()+checkDns,10000).ExitCode==0,"absent DNS rejected");
+                    Assert(worker.Execute(MockBatchEnvironment()+add+"\\n"+checkDns,10000).ExitCode!=0,"reappearing DNS accepted");
+                }
+            });
+            Test("mocked cleanup removes only proven exact route and rejects partial receipt", delegate
+            {
+                Fake f=new Fake();f.Capture();var entry=BatchEntry(Route("192.0.2.1","10.20.0.50/32"),true);
+                f.Results.Enqueue(Value("count=1"));f.Platform.CleanupBatch(new[]{entry},Owner,false);string script=f.Commands.Last();
+                entry.Applied=false;f.Results.Enqueue(Value("count=1"));f.Platform.CleanupBatch(new[]{entry},Owner,false);string partial=f.Commands.Last();
+                using (var worker = new DualPowerShellWorker())
+                {
+                    DualCommandResult ok=worker.Execute(MockBatchEnvironment()+script+"\nif($mockState.Removed -ne 1){throw 'missing_remove'}",10000);
+                    Assert(ok.ExitCode==0 && ok.Output.Contains("count=1"),"cleanup failed: "+ok.ErrorCode);
+                    Assert(worker.Execute(MockBatchEnvironment()+partial,10000).ExitCode!=0,"unconfirmed deletion");
+                    Assert(worker.Execute(MockBatchEnvironment()+"$mockState.Routes[0].RouteMetric=7;"+script,10000).ExitCode!=0,"changed route removed");
+                }
+            });
+            Test("mocked NRPT batch install and cleanup require exact single name server and owner", delegate
+            {
+                Fake f=new Fake();f.Capture();var entry=BatchEntry(Nrpt(),false);
+                f.Results.Enqueue(Value("count=1"));f.Platform.WriteNrptBatch(new[]{entry.Resource.Namespace},Owner);string add=f.Commands.Last();
+                f.Results.Enqueue(Value("count=1"));f.Platform.CleanupBatch(new[]{entry},Owner,false);string remove=f.Commands.Last();
+                using(var worker=new DualPowerShellWorker())
+                {
+                    DualCommandResult ok=worker.Execute(MockBatchEnvironment()+add+"\n"+remove+"\nif($mockState.Rules.Count -ne 0){throw 'not_removed'}",10000);
+                    Assert(ok.ExitCode==0 && ok.Output.Contains("count=1"),"DNS batch failed: "+ok.ErrorCode);
+                    foreach(string change in new[]{"$mockState.Rules[0].Comment='foreign';","$mockState.Rules[0].Namespace+=@('foreign.test');",
+                        "$mockState.Rules[0].NameServers+=@('192.0.2.53');"})
+                        Assert(worker.Execute(MockBatchEnvironment()+add+"\n"+change+remove,10000).ExitCode!=0,"modified namespace removed");
+                }
+            });
+            Test("mocked zero-write DNS marker only precedes mutation and a fresh single route reads back", delegate
+            {
+                Fake f=new Fake();f.Capture();var entry=BatchEntry(Nrpt(),false);
+                f.Results.Enqueue(Value("count=1"));f.Platform.WriteNrptBatch(new[]{entry.Resource.Namespace},Owner);string add=f.Commands.Last();
+                var route=Route("192.0.2.1","10.20.0.51/32");
+                f.Results.Enqueue(Value(null));f.Platform.Read(route);
+                string write=f.Platform.BuildResourceScript(route,"write","metric=1");
+                using(var worker=new DualPowerShellWorker())
+                {
+                    var conflict=worker.Execute(MockBatchEnvironment()+
+                        "Add-DnsClientNrptRule -Namespace '.corp.example.test' -Comment 'foreign' -NameServers '192.0.2.53';"+
+                        "function Add-DnsClientNrptRule {throw 'unexpected_write'};"+add,10000);
+                    Assert(conflict.ExitCode==0 && conflict.Output.Contains("no_write:nrpt_ownership_conflict"),"NRPT conflict not identified");
+                    var missing=worker.Execute(MockBatchEnvironment()+
+                        "function Add-DnsClientNrptRule {[CmdletBinding()]param($Namespace,$NameServers,$Comment,$DisplayName)};"+add,10000);
+                    Assert(missing.ExitCode!=0 && !missing.Output.Contains("no_write:"),"uncertain post-write readback relaxed");
+                    var ok=worker.Execute(MockBatchEnvironment()+write,10000);
+                    Assert(ok.ExitCode==0 && ok.Output.Contains("metric=1"),"single route did not read back");
+                }
+            });
             Test("real mocked route scripts reproduce competing-path cleanup failure without relaxing activation", delegate
             {
                 Fake f=new Fake();f.Capture();DualResource route=Route("192.0.2.1","10.20.0.50/32");
@@ -736,7 +956,7 @@ function Set-NetIPInterface {throw 'mock_unexpected_metric'}
                     DualCommandResult absent=w.Execute(MockRouteEnvironment(false)+cleanup,10000);
                     Assert(absent.ExitCode==0&&absent.Output.Contains("\"Value\":null"),"cleanup could not verify owned tuple absent beside foreign route: "+absent.ErrorCode);
                     DualCommandResult add=w.Execute(MockRouteEnvironment(false)+write,10000);
-                    Assert(add.ExitCode!=0&&add.Output.Length==0,"cleanup observation permitted a competing add");
+                    Assert(add.ExitCode==0 && add.Output.Contains("no_write:existing_route_not_owned"),"cleanup observation permitted a competing add");
                 }
             });
             Test("real mocked cleanup removes only owned tuple and preserves competing route", delegate

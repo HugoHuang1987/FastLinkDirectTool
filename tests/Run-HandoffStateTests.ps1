@@ -10,6 +10,28 @@ $ErrorActionPreference = 'Stop'
 $script = Join-Path (Split-Path -Parent $PSScriptRoot) 'Handoff-State.ps1'
 if (-not (Test-Path -LiteralPath $script)) { throw ('Handoff tool not found: ' + $script) }
 
+# Deterministic, local fixtures. Never depend on this machine's active route or VPN.
+function Get-NetIPInterface {
+    param($AddressFamily,$ErrorAction)
+    [pscustomobject]@{InterfaceIndex=1;InterfaceMetric=5;InterfaceAlias="WLAN";ConnectionState="Disconnected"}
+    [pscustomobject]@{InterfaceIndex=2;InterfaceMetric=55;InterfaceAlias="wired";ConnectionState="Connected"}
+    [pscustomobject]@{InterfaceIndex=3;InterfaceMetric=10;InterfaceAlias="third";ConnectionState="Connected"}
+}
+function Get-NetRoute {
+    param($AddressFamily,$DestinationPrefix,$PolicyStore,$ErrorAction)
+    [pscustomobject]@{InterfaceIndex=1;RouteMetric=0}
+    [pscustomobject]@{InterfaceIndex=2;RouteMetric=0}
+    [pscustomobject]@{InterfaceIndex=3;RouteMetric=80}
+}
+function Get-DnsClientNrptRule {
+    param($ErrorAction)
+    [pscustomobject]@{Comment='FastLinkDirectTool';NameServers=@('127.0.0.1')}
+    [pscustomobject]@{Comment='Unrelated';NameServers=@('127.0.0.1')}
+}
+function Get-NetAdapter { param($ErrorAction) [pscustomobject]@{Name='wired';Status='Up'} }
+function Get-NetTCPConnection { param($LocalPort,$State,$ErrorAction) }
+function Get-ScheduledTask { param($TaskName,$ErrorAction) }
+function Get-Process { param($Name,$ErrorAction) }
 $passed = 0
 function Assert-Test([string]$Name, [scriptblock]$Body) {
     & $Body
@@ -211,10 +233,20 @@ try {
         $facts = (Get-State $root).Facts
         # In a throwaway directory there is no git repo and no installed exe.
         Assert-True ($facts.GitHead -eq $null) 'A missing git repository must read as unknown, not as a value.'
-        Assert-True ($facts.InstalledExePresent -eq $null -or $facts.InstalledExePresent -eq $true) 'The installed-exe probe must be a real answer or unknown.'
+        Assert-True ($null -eq $facts.InstalledExePresent -or $facts.InstalledExePresent -is [bool]) 'The installed-exe probe must be a real answer or unknown.'
         Assert-True ($facts.DataDirectoryPresent -ne $null) 'Local data directory presence must always resolve.'
     }
 
+    Assert-Test 'low-cost disconnected Wi-Fi and unrelated DNS rules are excluded' {
+        $root = New-Sandbox
+        $null = Invoke-Handoff @{ Action = 'Init'; Root = $root; Owner = 'dev-A' }
+        $facts = (Get-State $root).Facts
+        Assert-True ($facts.DefaultEgressAdapter -eq 'wired') 'Default did not use connected links and total metric.'
+        Assert-True ($facts.NrptOwnedRuleCount -eq 1) 'Unrelated NRPT rule was counted.'
+        Assert-Refused 'Forced claim must respect an explicitly supplied revision.' {
+            Invoke-Handoff @{Action='Claim'; Root=$root; Owner='dev-B'; Force=$true; ExpectRevision=99}
+        }
+    }
     Assert-Test 'verify reports no drift when nothing moved' {
         $root = New-Sandbox
         $null = Invoke-Handoff @{ Action = 'Init'; Root = $root; Owner = 'dev-A' }

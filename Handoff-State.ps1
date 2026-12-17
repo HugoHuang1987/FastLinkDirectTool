@@ -214,7 +214,12 @@ function Get-HandoffFacts {
     }
 
     # --- network surface: read-only, nullable on failure ---
-    try { $facts['NrptOwnedRuleCount'] = @(Get-DnsClientNrptRule -ErrorAction Stop).Count }
+    try {
+        $facts['NrptOwnedRuleCount'] = @(Get-DnsClientNrptRule -ErrorAction Stop | Where-Object {
+            ($_.Comment -eq 'FastLinkDirectTool' -or $_.Comment -match '^FastLinkDirectTool\.DualNetwork:[0-9a-f-]{36}$') -and
+            @($_.NameServers).Count -eq 1 -and @($_.NameServers)[0] -eq '127.0.0.1'
+        }).Count
+    }
     catch { $facts['NrptOwnedRuleCount'] = $null }
     try {
         $listeners = @(Get-NetTCPConnection -LocalPort 53 -State Listen -ErrorAction Stop)
@@ -222,8 +227,21 @@ function Get-HandoffFacts {
     }
     catch { $facts['DnsTcp53ListenerCount'] = $null }
     try {
-        $default = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop | Sort-Object InterfaceMetric)
-        $facts['DefaultEgressAdapter'] = if ($default.Count -gt 0) { $default[0].InterfaceAlias } else { $null }
+        # A disabled radio can leave its preferred default route in ActiveStore.
+        # Rank only connected IPv4 interfaces. This is a preference, not a packet trace.
+        $online = @{}
+        foreach ($card in @(Get-NetIPInterface -AddressFamily IPv4 -ErrorAction Stop)) {
+            if ($card.ConnectionState -eq 'Connected') { $online[[int]$card.InterfaceIndex] = $card }
+        }
+        $ranked = @(foreach ($r in @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore -ErrorAction Stop)) {
+            $card = $online[[int]$r.InterfaceIndex]
+            if ($null -eq $card) { continue }
+            if ($null -eq $card.InterfaceMetric -or $null -eq $r.RouteMetric) { throw 'metric unavailable' }
+            [pscustomobject]@{ Name=$card.InterfaceAlias; Cost=([long]$r.RouteMetric + [long]$card.InterfaceMetric) }
+        })
+        $minimum = ($ranked | Measure-Object -Property Cost -Minimum).Minimum
+        $best = @($ranked | Where-Object Cost -eq $minimum | Select-Object -ExpandProperty Name -Unique)
+        $facts['DefaultEgressAdapter'] = if ($best.Count -eq 1) { $best[0] } else { $null }
     }
     catch { $facts['DefaultEgressAdapter'] = $null }
     try {
@@ -330,7 +348,11 @@ try {
             $state = Read-HandoffState
             if ($null -eq $state) { throw '尚未建立交接状态；执行 Claim 初始化。' }
             $current = Get-HandoffFacts
-            $drift = Compare-HandoffFacts -Recorded $state.Facts -Current $current
+            $drift = @(Compare-HandoffFacts -Recorded $state.Facts -Current $current)
+            $unknown = @($DriftKeys | Where-Object {
+                -not $current.Contains($_) -or $null -eq $current[$_] -or
+                $null -eq $state.Facts.PSObject.Properties[$_] -or $null -eq $state.Facts.PSObject.Properties[$_].Value
+            })
             $result = [ordered]@{
                 Revision     = $state.Revision
                 Owner        = $state.Owner
@@ -340,7 +362,8 @@ try {
                 DriftCount   = $drift.Count
                 Drift        = @($drift)
                 Current      = if ($Detailed) { $current } else { $null }
-                Verdict      = if ($drift.Count -eq 0) { '与交接记录一致，可信着手。' } else { '现场已变化；先逐项核对 Drift，再决定是否沿用记录。' }
+                Unknown      = $unknown
+                Verdict      = if ($drift.Count -eq 0 -and $unknown.Count) { '已可比字段一致，仍有未知项，操作前复核。' } elseif ($drift.Count -eq 0) { '可比字段与交接记录一致。' } else { '现场已变化；先逐项核对 Drift，再决定是否沿用记录。' }
             }
             $result | ConvertTo-Json -Depth 10
         }
@@ -374,6 +397,7 @@ try {
                     $event = @{ At = (Get-UtcStamp); Action = 'Claim'; By = $Owner; Revision = $state.Revision; Note = $Note }
                 }
                 else {
+                    if ($ExpectRevision -ge 0) { Assert-Revision -State $state -Expected $ExpectRevision -Verb 'Claim' }
                     $previous = $state.Owner
                     $state.Owner = $Owner
                     $state.ClaimedAtUtc = Get-UtcStamp

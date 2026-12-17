@@ -50,13 +50,9 @@ namespace FastLinkDirectTool.Modes
         public bool CorporateAdmissionVerified { get; set; }
         public bool DualConnectionAllowed { get; set; }
         public bool InternetReachabilityVerified { get; set; }
+        // The Internet and corporate flags describe the respective winning IPv4
+        // defaults in the Windows capture. Ties across interfaces prove neither.
         public bool ExternalDefaultPreferred { get; set; }
-        // True when the adapter that should carry unlisted traffic is the
-        // lowest-cost default exit. In a "default via Wi-Fi" deployment that is
-        // the corporate link; ExternalDefaultPreferred keeps its original
-        // meaning (the wired link is preferred) so older callers are unaffected.
-        // Callers set whichever one matches their rules and the planner checks
-        // only the relevant one.
         public bool DefaultExitVerified { get; set; }
         public bool Ipv6SafetyVerified { get; set; }
         public int StableSeconds { get; set; }
@@ -528,6 +524,17 @@ namespace FastLinkDirectTool.Modes
             return true;
         }
 
+        // The Windows capture reports the winning default route separately for
+        // each role. A successful wired probe alone cannot prove the Wi-Fi default.
+        public static bool IsExpectedDefault(ModeRequest request, NetworkSnapshot snapshot)
+        {
+            if (request == null || snapshot == null) return false;
+            if (request.Mode == WorkMode.WifiCorporateWiredInternet)
+                return snapshot.DefaultExitVerified && !snapshot.ExternalDefaultPreferred;
+            return request.Mode == WorkMode.WiredCorporateWifiInternet &&
+                (snapshot.DefaultExitVerified || snapshot.ExternalDefaultPreferred);
+        }
+
         public static ModePlan Build(ModeRequest request, NetworkSnapshot snapshot)
         { return BuildCore(request, snapshot, false); }
 
@@ -581,16 +588,12 @@ namespace FastLinkDirectTool.Modes
             if (snapshot.OtherDnsPolicyPresent) plan.Blockers.Add("存在非本工具 DNS 策略，禁止覆盖企业或其他软件策略。");
             if (!preparation && !snapshot.CorporateAdmissionVerified) plan.Blockers.Add("公司网络准入尚未确认。");
             if (!snapshot.DualConnectionAllowed) plan.Blockers.Add("公司是否允许双网同时连接尚未确认。");
-            // Which link carries unlisted traffic differs per deployment: the
-            // default exit must be the one the operator's rules imply. This is
-            // reported rather than assumed, and a missing proof still blocks.
             if (!snapshot.InternetReachabilityVerified) plan.Blockers.Add("指定外网接口的外网可用性尚未确认。");
-            // The adapter that must carry unlisted traffic depends on the deployment:
-            // "default via Wi-Fi" (this operator's rules) or the older "default via
-            // wired". Accept a proof for either so one build serves both, and never
-            // treat an unproven topology as ready.
-            if (!preparation && !snapshot.DefaultExitVerified && !snapshot.ExternalDefaultPreferred)
-                plan.Blockers.Add("尚未确认默认出口，不能保证未分类流量走对线路。");
+            // Preparation can precede a metric change. Start and verification cannot.
+            if (!preparation && !IsExpectedDefault(request, snapshot))
+                plan.Blockers.Add(request.Mode == WorkMode.WifiCorporateWiredInternet
+                    ? "未确认公司 Wi-Fi 是唯一优先的 IPv4 默认出口，无法保证未命中规则的流量走对线路。"
+                    : "尚未确认默认出口，不能保证未分类流量走对线路。");
             if (snapshot.StableSeconds < 8) plan.Blockers.Add("所选网络尚未稳定至少 8 秒。");
             string ipv6Blocker = Ipv6CompatibilityBlocker(request, snapshot);
             if (ipv6Blocker != null) plan.Blockers.Add(ipv6Blocker);
@@ -649,8 +652,17 @@ namespace FastLinkDirectTool.Modes
             }
             if (plan.Blockers.Count > 0) { plan.Blockers = plan.Blockers.Distinct().ToList(); return plan; }
 
-            Add(plan, "ProtectInternetDefault", "0.0.0.0/0", internet, "保护并核对外网出口优先级；不删除任何现有默认路由。");
-            Add(plan, "InternetDnsFallback", string.Join(",", internet.DnsServers.ToArray()), internet, "未命中公司规则的解析使用外网 DNS；不得泄露公司查询到外网。");
+            if (request.Mode == WorkMode.WifiCorporateWiredInternet)
+            {
+                Add(plan, "CorporateDefaultExit", "0.0.0.0/0", corporate, "核对未命中规则的 IPv4 流量默认走公司 Wi-Fi，保留现有默认路由。");
+                foreach (string dns in internet.DnsServers.Distinct(StringComparer.OrdinalIgnoreCase))
+                    Add(plan, "InternetDnsHostRoute", dns + "/32", internet, "指定外网 DNS 经有线访问，供外网规则使用。");
+            }
+            else
+            {
+                Add(plan, "ProtectInternetDefault", "0.0.0.0/0", internet, "保护并核对外网出口优先级；不删除任何现有默认路由。");
+                Add(plan, "InternetDnsFallback", string.Join(",", internet.DnsServers.ToArray()), internet, "未命中公司规则的解析使用外网 DNS；不得泄露公司查询到外网。");
+            }
             foreach (string dns in corporate.DnsServers.Distinct(StringComparer.OrdinalIgnoreCase))
                 Add(plan, "CorporateDnsHostRoute", dns + "/32", corporate, "确保公司 DNS 请求经指定公司接口；执行阶段需绑定源地址并核验路径。");
             foreach (ParsedModeRule rule in parsedRules.GroupBy(delegate(ParsedModeRule p) { return p.Pattern.Text + "|" + p.Target; }, StringComparer.OrdinalIgnoreCase).Select(delegate(IGrouping<string, ParsedModeRule> g) { return g.First(); }))
@@ -667,7 +679,7 @@ namespace FastLinkDirectTool.Modes
             }
             foreach (string cidr in cidrs) Add(plan, "CorporateCidrRoute", cidr, corporate, "显式公司网段扣除外网与本机保护范围后的最小路由；不自动扩大网段。");
             plan.CanSimulate = true; plan.Status = preparation ? "ReadyForPreparation" : "ReadyForSimulation";
-            if (preparation) plan.Warnings.Add("仅供准备公司认证路径；不表示准入通过，正式启用仍须满足完整准入和外网优先条件。");
+            if (preparation) plan.Warnings.Add("仅供准备公司认证路径，正式启用仍须满足完整准入和默认出口要求。");
             plan.Warnings.Add("仅为离线规划，未验证真实网络，也未应用任何配置。");
             plan.Warnings.Add("双网断连、系统策略、IPv6、应用自带 DNS/代理及共享 IP 均可能影响实际分流；没有自动切网或重启行为。");
             plan.Warnings.Add("已有规则必须逐项确认目标；有道、华为等公网域名不会自动判为公司内网。");

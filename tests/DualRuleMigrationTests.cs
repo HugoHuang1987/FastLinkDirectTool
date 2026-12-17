@@ -11,6 +11,70 @@ namespace FastLinkDirectTool.Tests
     {
         private static int count;
         private static void Check(bool value, string name) { if (!value) throw new Exception(name); count++; Console.WriteLine("PASS " + name); }
+        private static void Refuses(Action action, string reason)
+        {
+            bool refused = false;
+            try { action(); }
+            catch (InvalidOperationException) { refused = true; }
+            catch (IOException) { refused = true; }
+            Check(refused, reason);
+        }
+
+        private static void TestProfileSave(string directory)
+        {
+            var path = Path.Combine(directory, "save.json");
+            var other = Path.Combine(directory, "other.json");
+            var first = DualProfileStore.LoadFromPath(path, new string[0]);
+            var absent = DualProfileStore.LoadFromPath(path, new string[0]);
+            first.Mode = WorkMode.WifiCorporateWiredInternet;
+            for (int i = 0; i < 51; ++i)
+                first.Rules.Add(new ModeRule { Pattern = "rule" + i + ".example.test",
+                    Target = i < 39 ? RuleTarget.Corporate : RuleTarget.Internet });
+            DualProfileStore.SaveToPath(path, first);
+            Check(!File.ReadAllText(path).Contains("LoadedDigest") && !File.ReadAllText(path).Contains("LoadedPath"), "metadata excluded");
+            Refuses(() => DualProfileStore.SaveToPath(path, absent), "late creation never overwritten");
+            Refuses(() => DualProfileStore.SaveToPath(path, new DualModeProfile()), "unbound profile cannot write");
+            Refuses(() => DualProfileStore.SaveToPath(other, first), "origin cannot be swapped");
+            var old = DualProfileStore.LoadFromPath(path, null);
+            byte[] baseline = File.ReadAllBytes(path);
+            first.Rules.Add(new ModeRule {Pattern=".chatgpt.com",Target=RuleTarget.Internet});
+            first.Rules.Add(new ModeRule {Pattern=".openai.com",Target=RuleTarget.Internet});
+            DualProfileStore.SaveToPath(path, first);
+            var after = File.ReadAllBytes(path);
+            Check(File.ReadAllBytes(path+".bak").SequenceEqual(baseline), "exact 51 rule backup");
+            Refuses(() => DualProfileStore.SaveToPath(path, old), "stale 51 cannot replace 53");
+            Check(after.SequenceEqual(File.ReadAllBytes(path)) && File.ReadAllBytes(path+".bak").SequenceEqual(baseline), "conflict protects both files");
+            DualProfileStore.SaveToPath(path, first);
+            Check(File.ReadAllBytes(path+".bak").SequenceEqual(baseline), "no-op preserves previous backup");
+            first.Rules[0].Target = RuleTarget.Internet;
+            DualProfileStore.SaveToPath(path, first);
+            var loaded = DualProfileStore.LoadFromPath(path,null);
+            Check(loaded.Rules.Count==53 && loaded.Rules[0].Target==RuleTarget.Internet, "same window can save again");
+            Check(loaded.Rules[51].Pattern==".chatgpt.com" && loaded.Rules[52].Pattern==".openai.com", "domain additions persist across reopen");
+            using (DualProfileStore.HoldCurrent(path, loaded))
+            {
+                Refuses(() => File.WriteAllBytes(path, baseline), "in-place writer denied during activation");
+                File.WriteAllBytes(other,baseline);
+                Refuses(() => File.Replace(other, path, null), "rename denied during activation");
+                if (File.Exists(other)) File.Delete(other);
+            }
+            using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                Refuses(() => DualProfileStore.SaveToPath(path, loaded), "locked profile is not an absent file");
+            DateTime stamp = File.GetLastWriteTimeUtc(path);
+            string changed = File.ReadAllText(path).Replace("rule0.", "ruleZ.");
+            File.WriteAllText(path,changed,new UTF8Encoding(false));
+            File.SetLastWriteTimeUtc(path,stamp);
+            Refuses(() => DualProfileStore.SaveToPath(path, loaded), "same length and timestamp change detected");
+            Refuses(() => { using(DualProfileStore.HoldCurrent(path, loaded)) {} }, "post-probe change blocked before activation");
+            Check(File.ReadAllText(path)==changed, "external change preserved");
+            var current = DualProfileStore.LoadFromPath(path,null);
+            File.AppendAllText(path, " ");
+            Refuses(() => DualProfileStore.SaveToPath(path, current), "whitespace is also an external edit");
+            File.Delete(path);
+            Refuses(() => DualProfileStore.SaveToPath(path, current), "deleted file never resurrected");
+            Check(!File.Exists(path) && !File.Exists(path+".saving") && Directory.GetFiles(directory,"*.tmp").Length==0, "no pending files or locks");
+        }
+
         public static int Main()
         {
             try
@@ -82,6 +146,7 @@ namespace FastLinkDirectTool.Tests
                 string directory = Path.Combine(temporaryRoot, leaf); Directory.CreateDirectory(directory);
                 try
                 {
+                    TestProfileSave(directory);
                     var saved = new DualModeProfile { Mode = WorkMode.WifiCorporateWiredInternet, CorporateAdapterId = first,
                         InternetAdapterId = second, RulesConfirmed = true, CorporateCidrs = new List<string> { "10.44.0.0/24" },
                         Rules = Enumerable.Range(0,46).Select(i => new ModeRule { Pattern = "service" + i + ".corp.example.test", Target = RuleTarget.Corporate }).ToList() };

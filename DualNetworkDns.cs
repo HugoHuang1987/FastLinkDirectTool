@@ -388,9 +388,46 @@ namespace FastLinkDirectTool.Modes
         }
     }
 
+    // Process-scoped, monotonic counters. No packet contents, names or addresses
+    // leave the DNS code. A prepared reply does not prove delivery or HTTPS success.
+    internal static class DualDnsCounters
+    {
+        private static long handled, failures, negative, slow, corporate, internet;
+        internal static void Record(byte[] reply, long started)
+        {
+            Interlocked.Increment(ref handled);
+            int code = reply == null || reply.Length < 12 ? -1 : reply[3] & 15;
+            if (code == 3) Interlocked.Increment(ref negative);
+            else if (code != 0) Interlocked.Increment(ref failures);
+            if (Stopwatch.GetTimestamp() - started >= Stopwatch.Frequency) Interlocked.Increment(ref slow);
+        }
+        internal static void Routed(RuleTarget target)
+        {
+            if (target == RuleTarget.Corporate) Interlocked.Increment(ref corporate);
+            if (target == RuleTarget.Internet) Interlocked.Increment(ref internet);
+        }
+        internal static void AddTo(Dictionary<string, object> row)
+        {
+            row["dns_handled"] = Interlocked.Read(ref handled);
+            row["dns_errors"] = Interlocked.Read(ref failures);
+            row["dns_nxdomain"] = Interlocked.Read(ref negative);
+            row["dns_slow_1s"] = Interlocked.Read(ref slow);
+            row["dns_routed_corporate"] = Interlocked.Read(ref corporate);
+            row["dns_routed_internet"] = Interlocked.Read(ref internet);
+        }
+    }
+
     internal static class DualDnsPacketProcessor
     {
         internal static byte[] Handle(byte[] packet, bool clientTcp, DualDnsSession session, IDualDnsTransport transport, Func<bool> current)
+        {
+            long started = Stopwatch.GetTimestamp();
+            byte[] result = null;
+            try { return result = HandleCore(packet, clientTcp, session, transport, current); }
+            finally { DualDnsCounters.Record(result, started); }
+        }
+
+        private static byte[] HandleCore(byte[] packet, bool clientTcp, DualDnsSession session, IDualDnsTransport transport, Func<bool> current)
         {
             DualDnsQuestion question;
             try { question = DualDnsPacket.ReadQuery(packet); }
@@ -473,6 +510,14 @@ namespace FastLinkDirectTool.Modes
                         catch { return DualDnsPacket.Reply(question, null, 2, false); }
                     }
                     if (!installed || !current()) return DualDnsPacket.Reply(question, null, 2, false);
+                    DualDnsCounters.Routed(routed.Target);
+                    try
+                    {
+                        long tick = Stopwatch.GetTimestamp();
+                        foreach (var rr in safeRecords)
+                            DualPassiveFlows.Current.Remember(rr.Address, routed.Target, session.Generation, rr.Ttl, tick);
+                    }
+                    catch { /* Passive correlation is optional. Never fail an answer because of it. */ }
                     return reply;
                 }
                 catch { /* A second server is allowed only within the SAME role. */ }

@@ -18,8 +18,8 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using System.Xml;
 
-[assembly: AssemblyVersion("2.6.15.0")]
-[assembly: AssemblyFileVersion("2.6.15.0")]
+[assembly: AssemblyVersion("2.6.16.5")]
+[assembly: AssemblyFileVersion("2.6.16.5")]
 
 namespace FastLinkDirectTool
 {
@@ -55,73 +55,89 @@ namespace FastLinkDirectTool
                     return string.Equals(value, "--autostart", StringComparison.OrdinalIgnoreCase);
                 });
 
+                bool showOnly = args.Any(value => string.Equals(value, "--show", StringComparison.OrdinalIgnoreCase));
                 bool openNetworkMode = args.Any(value => string.Equals(value, "--network-mode", StringComparison.OrdinalIgnoreCase));
                 bool prepareNetworkMode = !autoStartLaunch && openNetworkMode && args.Any(value => string.Equals(value, "--prepare-network-mode", StringComparison.OrdinalIgnoreCase));
-                using (MainForm form = new MainForm(autoStartLaunch, openNetworkMode, prepareNetworkMode))
+                // Unattended launch: go straight to an active split instead of stopping
+                // at the prepared state. Recovery cannot depend on synthesising a click
+                // on the window - the mode window is a modal WinForms surface and
+                // simulated clicks do not reliably reach its buttons - so the same
+                // verified path is exposed as an explicit command-line intent.
+                // It still checks saved permission and a clean journal exactly like
+                // clicking the button does; it only supplies the "user pressed start"
+                // assertion up front.
+                bool startSplit = !autoStartLaunch && openNetworkMode && args.Any(value => string.Equals(value, "--start-split", StringComparison.OrdinalIgnoreCase));
+                using (MainForm form = new MainForm(autoStartLaunch, openNetworkMode, prepareNetworkMode, startSplit, showOnly))
                 {
-                    // Safety net for abnormal termination only. A helper-owned
-                    // NRPT rule pointing at 127.0.0.1 is a resolver instruction:
-                    // if this process disappears while those rules remain, every
-                    // listed name loses DNS and the machine looks "offline".
-                    // Normal exit cleans up properly through the runtime; this
-                    // handler exists purely for the crash/kill path.
-                    AppDomain.CurrentDomain.ProcessExit += delegate { EmergencyDnsFallback(); };
-                    AppDomain.CurrentDomain.UnhandledException += delegate { EmergencyDnsFallback(); };
+                    // ProcessExit also fires after an ordinary close. It cannot
+                    // prove journal ownership, drain callbacks or safely hand off
+                    // a deletion task. Only the verified runtime may remove DNS
+                    // dependencies. A crash leaves its write-ahead journal intact.
                     // Ensure BeginInvoke can queue safely even before Run starts
                     // pumping messages. This does not show or initialize a mode.
                     IntPtr mainHandle = form.Handle;
                     using (WindowActivationListener activation = new WindowActivationListener(activationRequest,
                         delegate(Action action) { form.BeginInvoke(action); }, form.RestoreCurrentWindow))
                         Application.Run(form);
+                    HealthEventLogger.Write("app_loop_returned");
                 }
             }
         }
 
-        // Last-resort DNS recovery for the abnormal-exit path only.
-        //
-        // While a dual session runs, this tool installs NRPT rules whose name
-        // servers are 127.0.0.1 and answers them from its own listener. If the
-        // process dies without cleaning up, those rules survive but nothing is
-        // listening, so every listed name fails to resolve and the machine
-        // appears to have lost all networking. The normal Stop/exit path
-        // already removes them in the correct order; this only covers the case
-        // where that path never ran.
-        //
-        // Deliberately narrow: it removes a rule only when it points at loopback
-        // AND carries this tool's ownership marker. Rules belonging to a VPN,
-        // the company or another application are never touched, and no global
-        // DNS setting is changed.
-        private static void EmergencyDnsFallback()
+        // A startup request is one-shot. Discard it on a pending or unreadable
+        // session, even if recovery is later completed while this process lives.
+        internal static bool ConsumeLaunchRequest(ref bool requested, bool pending)
         {
+            bool allow = requested && !pending;
+            requested = false;
+            return allow;
+        }
+    }
+
+    // A saved mode-three profile is a reason to leave mode one alone, never
+    // permission to start a split. A first --show must also be passive.
+    internal sealed class LegacyStartupGate
+    {
+        internal bool Initialized { get; private set; }
+
+        internal static bool Defer(bool showOnly, bool networkWindow, string path)
+        {
+            if (showOnly || networkWindow) return true;
             try
             {
-                // Run the cleanup out-of-process. The application does not
-                // reference System.Management.Automation, and shelling out keeps
-                // this crash path free of any assembly-loading failure.
-                string script =
-                    "$p='FastLinkDirectTool.DualNetwork:';" +
-                    "foreach($r in @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue)){" +
-                    "  $c=[string]$r.Comment;" +
-                    "  if($c.StartsWith($p)){" +
-                    "    $s=($r.NameServers -join ';');" +
-                    "    if($s -like '*127.0.0.1*'){ try { Remove-DnsClientNrptRule -Name $r.Name -Force -ErrorAction Stop } catch {} }" +
-                    "  }" +
-                    "}";
-                System.Diagnostics.ProcessStartInfo info = new System.Diagnostics.ProcessStartInfo
+                // File.Exists alone also returns false for access failures.
+                using (FileStream hold = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (StreamReader reader = new StreamReader(hold, Encoding.UTF8))
                 {
-                    FileName = "powershell.exe",
-                    Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + script.Replace("\"", "\\\"") + "\"",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                };
-                using (System.Diagnostics.Process process = System.Diagnostics.Process.Start(info))
-                {
-                    if (process != null) process.WaitForExit(4000);
+                    if (hold.Length == 0 || hold.Length > 1024 * 1024) return true;
+                    // Deserialization supplies default mode 2 even for {}.
+                    // Require explicit fields before preserving legacy behavior.
+                    var fields = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
+                    object mode;
+                    if (fields == null || !fields.TryGetValue("Mode", out mode) || !(mode is int) ||
+                        (int)mode != (int)Modes.WorkMode.WiredCorporateWifiInternet ||
+                        !fields.ContainsKey("Rules") || fields["Rules"] == null) return true;
+                    return Modes.DualProfileStore.LoadFromPath(path, new string[0]).Mode !=
+                        Modes.WorkMode.WiredCorporateWifiInternet;
                 }
             }
-            catch { /* A crash path must not throw a second failure. */ }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+            catch (Exception) { return true; }
+        }
+
+        internal void Initialize(bool defer, Func<bool> pending, Action initialize)
+        {
+            if (defer) return;
+            if (pending()) throw new InvalidOperationException("双网会话待核实，模式一未启动。");
+            if (Initialized) return;
+            initialize();
+            Initialized = true;
+        }
+
+        internal bool NeedsCleanup(bool enabled, bool cleanupPending)
+        {
+            return Initialized || enabled || cleanupPending;
         }
     }
 
@@ -1663,6 +1679,10 @@ namespace FastLinkDirectTool
     internal static class NrptManager
     {
         private const string Marker = "FastLinkDirectTool";
+        // Owner marker the split mode writes into every NRPT rule's Comment. The
+        // startup sweep needs it to tell those rules from a VPN's or another
+        // product's, which must never be touched.
+        private const string DualOwnerPrefix = "FastLinkDirectTool.DualNetwork:";
         private const string AppliedMarker = "__FASTLINK_NRPT_APPLIED__";
         private const string RemovedMarker = "__FASTLINK_NRPT_REMOVED__";
 
@@ -1752,12 +1772,19 @@ namespace FastLinkDirectTool
         private static void AppendRemove(StringBuilder script)
         {
             script.AppendLine("Write-Output '__FASTLINK_NRPT_STAGE__ cleanup_read'");
-            script.AppendLine("$owned=@(Get-DnsClientNrptRule -ErrorAction Stop | Where-Object { $_.Comment -eq '" + Marker + "' })");
+            // Legacy cleanup cannot prove ownership of another mode's DNS policy.
+            // Check before any delete and again before declaring the listener releasable.
+            script.AppendLine("$all=@(Get-DnsClientNrptRule -ErrorAction Stop)");
+            script.AppendLine("if (@($all | Where-Object { ([string]$_.Comment) -like '" + DualOwnerPrefix + "*' }).Count) { throw 'dual_policy_present' }");
+            script.AppendLine("$owned=@($all | Where-Object { $_.Comment -eq '" + Marker + "' })");
             script.AppendLine("$removed=0");
             script.AppendLine("foreach ($rule in $owned) { Remove-DnsClientNrptRule -Name $rule.Name -Force -ErrorAction Stop; $removed++; Write-Output ('__FASTLINK_NRPT_STAGE__ removed ' + $removed + '/' + $owned.Count) }");
             script.AppendLine("Write-Output '__FASTLINK_NRPT_STAGE__ cleanup_readback'");
-            script.AppendLine("$remaining=@(Get-DnsClientNrptRule -ErrorAction Stop | Where-Object { $_.Comment -eq '" + Marker + "' })");
+            script.AppendLine("$after=@(Get-DnsClientNrptRule -ErrorAction Stop)");
+            script.AppendLine("if (@($after | Where-Object { ([string]$_.Comment) -like '" + DualOwnerPrefix + "*' }).Count) { throw 'dual_policy_appeared' }");
+            script.AppendLine("$remaining=@($after | Where-Object { $_.Comment -eq '" + Marker + "' })");
             script.AppendLine("if ($remaining.Count -ne 0) { throw ('NRPT cleanup incomplete: ' + $remaining.Count) }");
+
         }
 
         private static void FlushDnsCache()
@@ -2729,15 +2756,29 @@ namespace FastLinkDirectTool
         private DateTime nextEnableAllowed = DateTime.MinValue;
         private readonly NetworkRefreshPolicy networkRefreshPolicy = new NetworkRefreshPolicy();
         private readonly RuleRefreshQueue ruleRefreshQueue = new RuleRefreshQueue();
+        private readonly LegacyStartupGate legacy = new LegacyStartupGate();
         private bool dualModeSessionSuppressed;
         private bool dualRecoveryPending;
         private bool prepareNetworkModeOnce;
+        // One-shot "start the split now" intent from --start-split. Separate from
+        // prepareNetworkModeOnce so the prepared and the active launch stay distinct.
+        private bool startSplitOnce;
         private Modes.DualModeForm activeModeWindow;
         private bool shownInitialized;
 
-        public MainForm(bool autoStartLaunch, bool openNetworkMode = false, bool prepareNetworkMode = false)
+        private bool CheckDualPending()
         {
-            prepareNetworkModeOnce = !autoStartLaunch && openNetworkMode && prepareNetworkMode;
+            dualRecoveryPending = true;
+            var probe = new Modes.DualNetworkRuntime(new Modes.DualNetworkWindowsPlatform(),
+                new Modes.DualFileJournal(), new Modes.DualNetworkDns());
+            dualRecoveryPending = probe.HasPending || probe.IsArmed || probe.IsActive;
+            return dualRecoveryPending;
+        }
+
+        public MainForm(bool autoStartLaunch, bool openNetworkMode = false, bool prepareNetworkMode = false, bool startSplit = false, bool showOnly = false)
+        {
+            prepareNetworkModeOnce = !showOnly && !autoStartLaunch && openNetworkMode && prepareNetworkMode;
+            startSplitOnce = !showOnly && !autoStartLaunch && openNetworkMode && startSplit;
             Text = "FastLink 直连助手";
             AppLogger.Log("UI process started. AutoStartLaunch=" + autoStartLaunch);
             Icon = SystemIcons.Shield;
@@ -2940,16 +2981,15 @@ namespace FastLinkDirectTool
                 {
                     // Recovery detection only: do not resume either mode across a
                     // crashed dual-network transaction or corrupt ownership file.
-                    var dualRecovery = new Modes.DualNetworkRuntime(new Modes.DualNetworkWindowsPlatform(),
-                        new Modes.DualFileJournal(), new Modes.DualNetworkDns());
-                    dualRecoveryPending = dualRecovery.HasPending || dualRecovery.IsArmed || dualRecovery.IsActive;
-                    if (dualRecoveryPending)
+                    if (CheckDualPending())
                     {
                         dualModeSessionSuppressed = true;
-                        throw new InvalidOperationException("发现双网模式待恢复记录；请打开“工作模式（1 / 2 / 3）”执行恢复清理。旧模式已暂停。");
+                        HealthEventLogger.Write("dual_recovery_required");
+                        throw new InvalidOperationException("上次分流还有未核实的记录。已暂停自动启动，部分域名可能无法访问。请先核对 DNS 和路由归属。");
                     }
-                    runtime.InitializeAndCleanLegacy();
-                    if (config.AutoStart && !StartupTask.IsInstalled()) StartupTask.Install();
+                    bool defer = LegacyStartupGate.Defer(showOnly, openNetworkMode, Modes.DualProfileStore.PathName);
+                    legacy.Initialize(defer, CheckDualPending, runtime.InitializeAndCleanLegacy);
+                    if (legacy.Initialized && config.AutoStart && !StartupTask.IsInstalled()) StartupTask.Install();
                 }).ContinueWith(delegate(Task task)
                 {
                     BeginInvoke((Action)delegate
@@ -2958,6 +2998,7 @@ namespace FastLinkDirectTool
                         if (task.IsFaulted)
                         {
                             dualModeSessionSuppressed = true;
+                            prepareNetworkModeOnce = startSplitOnce = false;
                             string message = "初始化清理失败，已停止自动开启：" + task.Exception.GetBaseException().Message;
                             SafeLog(message);
                             trayIcon.ShowBalloonTip(5000, "FastLink 直连助手", message, ToolTipIcon.Error);
@@ -2965,10 +3006,14 @@ namespace FastLinkDirectTool
                             if (openNetworkMode && dualRecoveryPending) BeginInvoke((Action)OpenDualNetworkMode);
                             return;
                         }
-                        if (openNetworkMode)
+                        if (!legacy.Initialized)
                         {
                             dualModeSessionSuppressed = true;
-                            BeginInvoke((Action)OpenDualNetworkMode);
+                            HealthEventLogger.Write("legacy_start_deferred");
+                            SafeLog("模式一自动开启已暂停。双网请打开工作模式，模式一请手动开启。");
+                            SafeLog("保留模式三配置时，手动开启模式一后的自动重连仅限本次运行。下次登录仍会暂停模式一。");
+                            RefreshUi();
+                            if (openNetworkMode) BeginInvoke((Action)OpenDualNetworkMode);
                             return;
                         }
                         monitorTimer.Start();
@@ -3144,7 +3189,7 @@ namespace FastLinkDirectTool
 
         private void CheckFastLink()
         {
-            if (busy || dualModeSessionSuppressed || dualRecoveryPending) return;
+            if (busy || !legacy.Initialized || dualModeSessionSuppressed || dualRecoveryPending) return;
             bool active = NetworkDetector.IsFastLinkActive();
             FastLinkConnectionInfo connection = FastLinkConnectionCompatibility.GetCurrent();
             fastLinkStatus.Text = active ? (connection.Active ? "Fastlink：已接通（系统代理）" : "Fastlink：已接通（虚拟网卡）") : "Fastlink：未接通";
@@ -3563,9 +3608,8 @@ namespace FastLinkDirectTool
 
         private void MainSwitchChanged(object sender, EventArgs e)
         {
-            if (dualRecoveryPending) { SafeLog("请先在双网模式窗口完成恢复清理。"); return; }
-            if (!busy) dualModeSessionSuppressed = false;
-            if (busy) return;
+            if (dualRecoveryPending) { SafeLog("请先在双网模式窗口完成恢复清理。"); RefreshUi(); return; }
+            if (busy) { RefreshUi(); return; }
             networkRefreshPolicy.Reset();
             if (runtime.CleanupPending)
             {
@@ -3576,7 +3620,7 @@ namespace FastLinkDirectTool
             if (mainSwitch.Checked)
             {
                 manualOffUntilReconnect = false;
-                BeginEnable("正在开启直连…");
+                BeginEnable("正在开启直连…", true);
             }
             else if (runtime.Enabled)
             {
@@ -3590,32 +3634,53 @@ namespace FastLinkDirectTool
             return new RuleSet(ruleList.Items.Cast<string>().ToList());
         }
 
-        private void BeginEnable(string message)
+        private void BeginEnable(string message, bool manual = false)
         {
-            if (busy || runtime.Enabled || runtime.CleanupPending || DateTime.Now < nextEnableAllowed) return;
+            if (busy || runtime.Enabled || runtime.CleanupPending || dualRecoveryPending) return;
+            if (!manual && (!legacy.Initialized || dualModeSessionSuppressed)) return;
+            TimeSpan remaining = nextEnableAllowed - DateTime.Now;
+            if (remaining > TimeSpan.Zero)
+            {
+                if (manual)
+                {
+                    SafeLog("上次开启失败，请在 " + Math.Ceiling(remaining.TotalSeconds) + " 秒后重试。");
+                    RefreshUi();
+                }
+                return;
+            }
             busy = true;
             SafeLog(message);
             RuleSet rules = CurrentRules();
             long rulesRevision = ruleRefreshQueue.RequestedRevision;
             bool privateNetworks = config.DirectPrivateNetworks;
-            Task.Run(delegate { runtime.Enable(rules, privateNetworks); }).ContinueWith(delegate(Task task)
+            Task.Run(delegate
+            {
+                // Only an explicit mode-one request can leave a passive launch.
+                legacy.Initialize(false, CheckDualPending, runtime.InitializeAndCleanLegacy);
+                runtime.Enable(rules, privateNetworks);
+            }).ContinueWith(delegate(Task task)
             {
                 BeginInvoke((Action)delegate
                 {
                     busy = false;
+                    if (manual && !task.IsFaulted)
+                    {
+                        dualModeSessionSuppressed = false;
+                        monitorTimer.Start();
+                    }
                     ruleRefreshQueue.Complete(rulesRevision, !task.IsFaulted);
                     if (task.IsFaulted)
                     {
                         nextEnableAllowed = DateTime.Now.AddMinutes(1);
                         manualOffUntilReconnect = true;
                         Exception error = task.Exception.GetBaseException();
-                        SafeLog("开启失败，已暂停自动重试；请手动重试或等待 FastLink 下次接通：" + error.Message);
+                        SafeLog("开启失败，已暂停自动重试。请先核对提示，再手动重试。" + error.Message);
                         trayIcon.ShowBalloonTip(4000, "FastLink 直连助手", "开启失败，已暂停自动重试：" + error.Message, ToolTipIcon.Error);
                     }
                     else
                     {
                         SafeLog("直连已开启。规则数：" + rules.NormalizedRules.Count);
-                        trayIcon.ShowBalloonTip(2500, "FastLink 直连助手", "直连模式已自动开启", ToolTipIcon.Info);
+                        trayIcon.ShowBalloonTip(2500, "FastLink 直连助手", manual ? "直连模式已手动开启" : "直连模式已自动开启", ToolTipIcon.Info);
                     }
                     RefreshUi();
                 });
@@ -3788,6 +3853,8 @@ namespace FastLinkDirectTool
             mainSwitch.Text = runtime.CleanupPending ? "重试安全清理" : (runtime.Enabled ? "关闭直连" : "立即开启直连");
             mainSwitch.BackColor = runtime.Enabled ? Color.FromArgb(210, 242, 218) : SystemColors.Control;
             mainSwitch.CheckedChanged += MainSwitchChanged;
+            if (dualModeSessionSuppressed && !runtime.Enabled && !runtime.CleanupPending)
+                fastLinkStatus.Text = "模式一自动开启已暂停，需要时请手动开启。";
             mainSwitch.Enabled = !dualRecoveryPending;
             if (dualRecoveryPending) directStatus.Text = "双网模式：待恢复，请打开网络模式窗口";
         }
@@ -3842,6 +3909,14 @@ namespace FastLinkDirectTool
             if (busy)
             {
                 SafeLog("当前操作尚未完成，请稍后重试退出。");
+                return;
+            }
+            if (!legacy.NeedsCleanup(runtime.Enabled, runtime.CleanupPending))
+            {
+                // The pending and busy guards above still take priority. A
+                // passive controller must never sweep another mode on exit.
+                allowExit = true;
+                Close();
                 return;
             }
             busy = true;
@@ -3904,9 +3979,9 @@ namespace FastLinkDirectTool
                     // Modal ownership keeps the legacy monitor/UI from mutating
                     // routes until the dual session has verified its own cleanup.
                     bool legacyRequested = false;
-                    bool prepareOnce = prepareNetworkModeOnce;
-                    prepareNetworkModeOnce = false;
-                    using (Modes.DualModeForm form = new Modes.DualModeForm(config.Rules, SafeLog, prepareOnOpen: prepareOnce))
+                    bool prepareOnce = Program.ConsumeLaunchRequest(ref prepareNetworkModeOnce, dualRecoveryPending);
+                    bool startOnce = Program.ConsumeLaunchRequest(ref startSplitOnce, dualRecoveryPending);
+                    using (Modes.DualModeForm form = new Modes.DualModeForm(config.Rules, SafeLog, prepareOnOpen: prepareOnce, startSplitOnOpen: startOnce))
                     {
                         activeModeWindow = form;
                         // Hide the legacy window BEFORE entering the modal
@@ -3953,7 +4028,7 @@ namespace FastLinkDirectTool
                         // application exit must never flash the old window back.
                         trayIcon.Visible = mainTrayWasVisible;
                         ShowFromTray();
-                        monitorTimer.Start();
+                        if (legacy.Initialized) monitorTimer.Start();
                     }
                 }
                 if (exitRequested) ExitAndClean();

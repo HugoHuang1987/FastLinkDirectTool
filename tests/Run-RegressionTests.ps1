@@ -44,6 +44,9 @@ function Invoke-MockedRemoval([string]$ScriptText, [string]$Scenario, [int]$Expe
         if ($script:MockScenario -eq 'readback-error' -and $script:MockGetCount -ge 2) {
             throw 'simulated NRPT readback failure'
         }
+        if ($script:MockScenario -eq 'dual-present' -or ($script:MockScenario -eq 'dual-late' -and $script:MockGetCount -eq 2)) {
+            $script:MockRules += [pscustomobject]@{ Name = 'other-session'; Comment = 'FastLinkDirectTool.DualNetwork:other'; NameServers = '127.0.0.1'; Namespace = 'dual.example.test' }
+        }
         return $script:MockRules
     }
 
@@ -111,6 +114,10 @@ function Invoke-MockedRemoval([string]$ScriptText, [string]$Scenario, [int]$Expe
 
 try {
     Assert-True (Test-Path -LiteralPath $compiler) 'Windows .NET Framework C# compiler not found.'
+    $entryPoint = [IO.File]::ReadAllText((Join-Path $projectRoot 'FastLinkDirectTool.cs'))
+    $program = $entryPoint.Substring(0, $entryPoint.IndexOf('internal sealed class WindowActivationListener'))
+    Assert-True ($program -notmatch 'Remove-DnsClientNrptRule|EmergencyDnsFallback|ProcessExit\s*\+=|UnhandledException\s*\+=') 'Unscoped exit handlers require an ownership and lifecycle review.'
+    Write-Output 'PASS no process-wide exit DNS sweep'
     $arguments = @(
         '/nologo', '/target:exe', '/optimize+', '/platform:anycpu', '/codepage:65001',
         '/main:FastLinkDirectTool.Tests.NrptRegressionTests',
@@ -145,6 +152,13 @@ try {
     Assert-True (-not $result.Failed -and $result.Removed.Count -eq 0 -and $marker -in $result.Output) 'Already-clean state was not handled idempotently.'
     Write-Output 'PASS generated script accepts an already-clean state'
 
+    foreach ($scenario in @('dual-present','dual-late')) {
+        $result = Invoke-MockedRemoval $scriptText $scenario
+        Assert-True ($result.Failed -and $marker -notin $result.Output) 'Dual dependencies must block legacy cleanup success.'
+        Assert-True ('other-session' -in $result.RemainingNames) 'Another session lost a dependency.'
+        if ($scenario -eq 'dual-present') { Assert-True ($result.Removed.Count -eq 0) 'Did not block before first delete.' }
+        Write-Output ('PASS legacy cleanup preserves dual dependencies ' + $scenario)
+    }
     foreach ($scenario in @('delete-error', 'residual-rule', 'readback-error')) {
         $result = Invoke-MockedRemoval $scriptText $scenario
         Assert-True $result.Failed ('Cleanup incorrectly succeeded for ' + $scenario)
@@ -183,7 +197,7 @@ try {
 
     $countLine = @($testOutput | Where-Object { $_ -match '^C_SHARP_TESTS_OK [0-9]+$' })[-1]
     Assert-True ([bool]$countLine) 'Missing C# test-count evidence.'
-    $totalTests = [int]($countLine -replace '^C_SHARP_TESTS_OK ', '') + 9 + $handoffTests
+    $totalTests = [int]($countLine -replace '^C_SHARP_TESTS_OK ', '') + 12 + $handoffTests
     Write-Output ("ALL_REGRESSION_TESTS_OK {0} (no live DNS or route operations)" -f $totalTests)
 }
 finally {

@@ -46,6 +46,10 @@ namespace FastLinkDirectTool.Modes
 
     public sealed class DualModeProfile
     {
+        // Internal provenance is never accepted from, or emitted into, JSON.
+        // Empty digest = observed missing. Null = never loaded by the store.
+        internal string LoadedPath { get; set; }
+        internal string LoadedDigest { get; set; }
         public WorkMode Mode { get; set; }
         public string CorporateAdapterId { get; set; }
         public string InternetAdapterId { get; set; }
@@ -126,26 +130,129 @@ namespace FastLinkDirectTool.Modes
         // saved-profile regression fixtures without touching LocalAppData.
         internal static DualModeProfile LoadFromPath(string path, IEnumerable<string> source)
         {
-            if (string.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path)) throw new ArgumentException("Profile path must be absolute.");
-            if (!File.Exists(path)) return new DualModeProfile { Rules = DualRuleMigration.Propose(source) };
-            FileInfo file = new FileInfo(path);
-            if (file.Length > 1024 * 1024) throw new InvalidOperationException("双网配置过大，已停止读取。");
-            DualModeProfile profile = new JavaScriptSerializer().Deserialize<DualModeProfile>(File.ReadAllText(path, Encoding.UTF8));
+            path = Absolute(path);
+            byte[] bytes = null;
+            try { using (var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read)) bytes = ReadBounded(stream); }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+            if (bytes == null) return new DualModeProfile { Rules = DualRuleMigration.Propose(source),
+                LoadedPath = path, LoadedDigest = string.Empty };
+            DualModeProfile profile;
+            using (var text = new StreamReader(new MemoryStream(bytes), new UTF8Encoding(false, true), true))
+                profile = new JavaScriptSerializer().Deserialize<DualModeProfile>(text.ReadToEnd());
             Validate(profile);
+            profile.LoadedPath = path;
+            profile.LoadedDigest = Digest(bytes);
             return profile;
         }
-        internal static void Save(DualModeProfile profile)
+
+        private const int MaximumBytes = 1024 * 1024;
+        private const string Changed = "规则文件已变化。请记下未保存的修改，安全退出助手后重新打开核对。收起窗口不会重载。";
+
+        private static string Absolute(string path)
         {
-            Validate(profile);
-            Directory.CreateDirectory(DirectoryPath);
-            string temporary = PathName + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            if (string.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path)) throw new ArgumentException("Profile path must be absolute.");
+            return Path.GetFullPath(path);
+        }
+
+        private static string Digest(byte[] bytes)
+        {
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "");
+        }
+
+        private static byte[] ReadBounded(FileStream file)
+        {
+            if (file.Length > MaximumBytes) throw new InvalidOperationException("双网配置过大，已停止读取。");
+            byte[] bytes = new byte[(int)file.Length];
+            int offset = 0;
+            while (offset < bytes.Length)
+            {
+                int read = file.Read(bytes, offset, bytes.Length - offset);
+                if (read == 0) throw new EndOfStreamException("规则文件读取不完整。");
+                offset += read;
+            }
+            return bytes;
+        }
+
+        private static void RequireOrigin(string path, DualModeProfile profile)
+        {
+            if (profile == null || profile.LoadedDigest == null ||
+                !string.Equals(path, profile.LoadedPath, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("缺少原始配置版本，请重新打开网络模式窗口。");
+        }
+
+        // The caller holds this read handle until the transition completes.
+        // Allow atomic replacement only on the save path, never during Start.
+        internal static FileStream HoldCurrent(string path, DualModeProfile profile, bool replacing = false)
+        {
+            path = Absolute(path);
+            RequireOrigin(path, profile);
+            FileStream stream;
+            try { stream = File.Open(path, FileMode.Open, FileAccess.Read,
+                replacing ? FileShare.Read | FileShare.Delete : FileShare.Read); }
+            catch (FileNotFoundException) { throw new InvalidOperationException(Changed); }
+            catch (DirectoryNotFoundException) { throw new InvalidOperationException(Changed); }
             try
             {
-                File.WriteAllText(temporary, new JavaScriptSerializer().Serialize(profile), new UTF8Encoding(false));
-                if (File.Exists(PathName)) File.Replace(temporary, PathName, PathName + ".bak");
-                else File.Move(temporary, PathName);
+                if (Digest(ReadBounded(stream)) != profile.LoadedDigest) throw new InvalidOperationException(Changed);
+                return stream;
             }
-            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+            catch { stream.Dispose(); throw; }
+        }
+
+        internal static void Save(DualModeProfile profile)
+        {
+            SaveToPath(PathName, profile);
+        }
+
+        internal static void SaveToPath(string path, DualModeProfile profile)
+        {
+            path = Absolute(path);
+            RequireOrigin(path, profile);
+            Validate(profile);
+            byte[] next = new UTF8Encoding(false, true).GetBytes(new JavaScriptSerializer().Serialize(profile));
+            if (next.Length > MaximumBytes) throw new InvalidOperationException("配置过大，保留原文件。");
+            string proposed = Digest(next);
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            // All instances of this writer serialize version checks and commits.
+            using (new FileStream(path + ".saving", FileMode.CreateNew, FileAccess.Write,
+                FileShare.None, 1, FileOptions.DeleteOnClose))
+            {
+                string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                bool created = false;
+                try
+                {
+                    using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        created = true;
+                        output.Write(next, 0, next.Length);
+                        output.Flush(true);
+                    }
+                    if (profile.LoadedDigest.Length == 0)
+                    {
+                        if (File.Exists(path)) throw new InvalidOperationException(Changed);
+                        File.Move(temporary, path); // No replacement of a newly created file.
+                    }
+                    else
+                    {
+                        using (HoldCurrent(path, profile, true))
+                        {
+                            if (profile.LoadedDigest == proposed) return;
+                            File.Replace(temporary, path, path + ".bak");
+                        }
+                        // An external writer can ignore the sidecar and rename concurrently.
+                        // Detect a different preimage and retain the backup for review.
+                        using (FileStream previous = File.OpenRead(path + ".bak"))
+                            if (Digest(ReadBounded(previous)) != profile.LoadedDigest)
+                                throw new InvalidOperationException("检测到同时写入，已暂停。请核对当前文件与 .bak 备份，暂勿再次保存。");
+                    }
+                    using (FileStream current = File.OpenRead(path))
+                        if (Digest(ReadBounded(current)) != proposed) throw new InvalidOperationException(Changed);
+                    profile.LoadedDigest = proposed;
+                }
+                finally { if (created && File.Exists(temporary)) File.Delete(temporary); }
+            }
         }
         private static void Validate(DualModeProfile profile)
         {

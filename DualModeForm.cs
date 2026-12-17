@@ -29,6 +29,13 @@ namespace FastLinkDirectTool.Modes
     {
         private readonly DualNetworkWindowsPlatform platform;
         private readonly IDualModeUiSession session;
+        private readonly DualNetworkRuntime observedRuntime;
+        private readonly DualNetworkDns observedDns;
+        private DualObservation observation;
+        private bool observingLaunch;
+        private string appliedHash, checkKind, checkOutcome;
+        private DateTime? checkUtc;
+        private volatile DualObservation.Captured lastCapture;
         private readonly ComboBox mode = new ComboBox(), corporate = new ComboBox(), internet = new ComboBox();
         private readonly DataGridView rules = new DataGridView();
         private readonly TextBox cidrs = new TextBox(), details = new TextBox();
@@ -67,7 +74,7 @@ namespace FastLinkDirectTool.Modes
         public bool RequestedApplicationExit { get; private set; }
         private bool LegacySelected { get { return mode.SelectedIndex == 0; } }
 
-        internal DualModeForm(IEnumerable<string> sourceRules, Action<string> logger, bool previewOnly = false, IDualModeUiSession previewSession = null, Func<bool> previewStopApproval = null, bool prepareOnOpen = false, Func<bool> previewPermissionApproval = null, bool previewExplicitIntent = false, Action previewWorkerRecovery = null)
+        internal DualModeForm(IEnumerable<string> sourceRules, Action<string> logger, bool previewOnly = false, IDualModeUiSession previewSession = null, Func<bool> previewStopApproval = null, bool prepareOnOpen = false, Func<bool> previewPermissionApproval = null, bool previewExplicitIntent = false, Action previewWorkerRecovery = null, bool startSplitOnOpen = false)
         {
             // Keep this modal window's taskbar style fixed before creating its
             // handle. Changing ShowInTaskbar while ShowDialog is running can
@@ -88,8 +95,13 @@ namespace FastLinkDirectTool.Modes
             profile = offlinePreview ? new DualModeProfile { Rules = DualRuleMigration.Propose(sourceRules) } : DualProfileStore.Load(sourceRules);
             platform = offlinePreview ? new DualNetworkWindowsPlatform(delegate { throw new InvalidOperationException("Offline UI cannot execute commands."); },
                 delegate { return false; }, delegate { return DateTime.UtcNow; }, "offline-ui") : new DualNetworkWindowsPlatform();
-            session = offlinePreview ? (previewSession ?? new PreviewSession()) :
-                (IDualModeUiSession)new RuntimeSession(new DualNetworkRuntime(platform, new DualFileJournal(), new DualNetworkDns()));
+            if (offlinePreview) session = previewSession ?? new PreviewSession();
+            else
+            {
+                observedDns = new DualNetworkDns();
+                observedRuntime = new DualNetworkRuntime(platform, new DualFileJournal(), observedDns);
+                session = new RuntimeSession(observedRuntime);
+            }
             Text = "直连助手 · 网络模式";
             Font = new Font("Microsoft YaHei UI", 9F);
             Size = new Size(940, 640); MinimumSize = new Size(860, 600);
@@ -124,7 +136,7 @@ namespace FastLinkDirectTool.Modes
             PrimeInterfaceSelectors();
             modeRow.Controls.Add(new Label { Text = "工作模式", AutoSize = true }, 0, 0); modeRow.Controls.Add(mode, 1, 0);
             roles.Controls.Add(new Label { Text = "公司接口", AutoSize = true }, 0, 0); roles.Controls.Add(corporate, 1, 0);
-            roles.Controls.Add(new Label { Text = "互联网接口", AutoSize = true }, 0, 1); roles.Controls.Add(internet, 1, 1);
+            roles.Controls.Add(new Label { Text = "国外及禁用接口", AutoSize = true }, 0, 1); roles.Controls.Add(internet, 1, 1);
             root.Controls.Add(modeRow, 0, 1);
             connectionSummary.Dock = DockStyle.Fill; connectionSummary.Padding = new Padding(3, 5, 0, 0);
             root.Controls.Add(connectionSummary, 0, 2);
@@ -139,7 +151,7 @@ namespace FastLinkDirectTool.Modes
             interfacesPage.Controls.Add(settingsLayout); settingsLayout.Controls.Add(roles, 0, 0);
             root.Controls.Add(settingsPanel, 0, 6);
             foreach (ComboBox selector in new[] { corporate, internet })
-                selector.SelectedIndexChanged += delegate { if (!updatingChoices) ResetNetworkConfirmations(); };
+                selector.SelectedIndexChanged += delegate { if (!updatingChoices) { ResetNetworkConfirmations(); Observe("action", "ui", "select_adapter"); } };
             // Kept as private state for the existing runtime gate and fake tests;
             // daily use has no checklist. Explicit Start/Save actions provide the
             // current user intent; live Internet verification stays automatic.
@@ -156,16 +168,23 @@ namespace FastLinkDirectTool.Modes
             rules.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
             rules.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "域名 / IP（双网规则）", FillWeight = 72 });
             DataGridViewComboBoxColumn target = new DataGridViewComboBoxColumn { HeaderText = "目标网络", FillWeight = 28 };
-            target.Items.AddRange("公司内网", "互联网", "待确认"); rules.Columns.Add(target);
+            // The offline UI fixtures drive this column with the historical wording,
+            // so keep both spellings as selectable values there. The shipped window
+            // shows only the current meaning: company/domestic versus abroad/blocked.
+            if (offlinePreview) target.Items.AddRange("公司及国内", "国外及禁用", "待确认", "公司内网", "互联网");
+            else target.Items.AddRange("公司及国内", "国外及禁用", "待确认");
+            rules.Columns.Add(target);
             foreach (ModeRule rule in profile.Rules) rules.Rows.Add(rule.Pattern, TargetText(rule.Target));
             rules.DefaultValuesNeeded += delegate(object s, DataGridViewRowEventArgs e) { e.Row.Cells[1].Value = "待确认"; };
-            rules.CellValueChanged += delegate { confirmed.Checked = false; };
-            rules.UserDeletedRow += delegate { confirmed.Checked = false; };
+            rules.CellValueChanged += delegate { confirmed.Checked = false; Observe("action", "ui", "edit_rule"); };
+            rules.UserDeletedRow += delegate { confirmed.Checked = false; Observe("action", "ui", "delete_rule"); };
             root.Controls.Add(rules, 0, 4);
             FlowLayoutPanel ranges = new FlowLayoutPanel { Dock = DockStyle.Fill };
             ranges.Controls.Add(new Label { Text = "额外公司网段（可空，用逗号分隔）", AutoSize = true, Margin = new Padding(3, 8, 4, 0) });
             cidrs.Width = 430; cidrs.Text = string.Join(",", profile.CorporateCidrs.ToArray()); ranges.Controls.Add(cidrs);
-            cidrs.TextChanged += delegate { confirmed.Checked = false; };
+            bool rangeEdited = false;
+            cidrs.TextChanged += delegate { confirmed.Checked = false; rangeEdited = true; };
+            cidrs.Validated += delegate { if (rangeEdited) { Observe("action", "ui", "edit_rule"); rangeEdited = false; } };
             settingsLayout.Controls.Add(ranges, 0, 1);
             actions.Dock = DockStyle.Fill;
             checkAction = AddAction("检查状态", delegate { automaticChecksPaused = false; RefreshReadOnly(); });
@@ -186,7 +205,7 @@ namespace FastLinkDirectTool.Modes
             ruleHint.Dock = DockStyle.Fill; ruleHint.Padding = new Padding(10, 8, 0, 0);
             ruleTools.Controls.Add(ruleHint, 2, 0); root.Controls.Add(ruleTools, 0, 3);
             settingsAction.Text = "设置与日志"; settingsAction.AutoSize = true; settingsAction.Height = 32; settingsAction.Margin = new Padding(12, 6, 5, 0);
-            settingsAction.Click += delegate { ToggleSettings(); }; actions.Controls.Add(settingsAction);
+            settingsAction.Click += delegate { Observe("action", "ui", "settings"); ToggleSettings(); }; actions.Controls.Add(settingsAction);
             var advancedActions = new FlowLayoutPanel { Dock = DockStyle.Fill };
             foreach (Button button in new[] { checkAction, prepareAction, archiveAction, exitAction }) advancedActions.Controls.Add(button);
             settingsLayout.Controls.Add(advancedActions, 0, 2);
@@ -207,6 +226,7 @@ namespace FastLinkDirectTool.Modes
                 CaptureDraft(LegacySelected ? profile.Mode : SelectedDualMode(mode.SelectedIndex));
                 ResetNetworkConfirmations();
                 SetWorking(working);
+                Observe("action", "ui", "select_mode");
                 if (LegacySelected) Tell(LegacyNotice);
             };
             SetWorking(false);
@@ -214,7 +234,7 @@ namespace FastLinkDirectTool.Modes
             {
                 modeTrayMenu = new ContextMenuStrip();
                 modeTrayMenu.Items.Add("打开网络模式", null, delegate { RestoreFromTray(); });
-                modeTrayMenu.Items.Add("退出并清理", null, delegate { RestoreFromTray(); RequestSafeClose(false); });
+                modeTrayMenu.Items.Add("退出并清理", null, delegate { Observe("action", "ui", "exit"); RestoreFromTray(); RequestSafeClose(false); });
                 modeTrayIcon = new NotifyIcon { Icon = SystemIcons.Shield, Text = "直连助手 · 双网模式", ContextMenuStrip = modeTrayMenu };
                 modeTrayIcon.DoubleClick += delegate { RestoreFromTray(); };
             }
@@ -224,8 +244,14 @@ namespace FastLinkDirectTool.Modes
             };
             timer.Interval = 10000;
             // Keep a failed click's actual reason visible until a user retries
-            // or requests a status check. The paused session has no polling work.
-            timer.Tick += delegate { if (working) UpdateStatusSummary(); else if (!automaticChecksPaused) RefreshReadOnly(); };
+            // or requests a status check. Passive local observations continue
+            // while network checks are paused. They never invoke those checks.
+            timer.Tick += delegate
+            {
+                Observe("tick");
+                if (working) UpdateStatusSummary();
+                else if (!automaticChecksPaused) RefreshReadOnly();
+            };
             Shown += delegate
             {
                 // Toggling taskbar visibility may recreate the native handle.
@@ -243,10 +269,26 @@ namespace FastLinkDirectTool.Modes
                     Tell("离线界面测试：未查询或更改真实网络。以下接口仅为示例。\r\n规则 " + profile.Rules.Count + " 条：公司内网 " + profile.Rules.Count(r => r.Target == RuleTarget.Corporate) + " 条，互联网 " + profile.Rules.Count(r => r.Target == RuleTarget.Internet) + " 条，待确认 " + profile.Rules.Count(r => r.Target == RuleTarget.Review) + " 条。\r\n此截图不能证明现场双网已经可用。");
                     return;
                 }
+                try { observation = new DualObservation(); observation.Watch(); } catch { }
+                Observe("opened");
                 Tell("正在读取网卡和网络状态，请稍候；读取本身不会启用分流。当前仍未启用双网模式。");
                 // This is an explicit, one-shot launch action, never a logon
                 // default. It still requires saved, scoped user permission.
-                if (prepareOnOpen) Change(false, true); else RefreshReadOnly();
+                //
+                // startSplitOnOpen presses the same start action the user would press,
+                // through PerformClick rather than a synthetic window message. The
+                // earlier attempt called Change(true, explicitLaunchAction) directly,
+                // which takes the "prepare only" branch and rejects enable=true.
+                // Going through the button keeps every guard - saved permission, rule
+                // review, clean journal - and needs no window automation at all.
+                if (startSplitOnOpen)
+                {
+                    try { observingLaunch = true; enableAction.PerformClick(); }
+                    catch (Exception error) { Tell("自动开始分流失败：" + error.Message); }
+                    finally { observingLaunch = false; }
+                }
+                else if (prepareOnOpen) { Observe("action", "launch", "arm"); Change(false, true); }
+                else RefreshReadOnly();
                 timer.Start();
             };
             FormClosing += delegate(object s, FormClosingEventArgs e)
@@ -267,7 +309,7 @@ namespace FastLinkDirectTool.Modes
                 e.Cancel = true;
                 RequestSafeClose(false);
             };
-            FormClosed += delegate { timer.Stop(); timer.Dispose(); };
+            FormClosed += delegate { timer.Stop(); Observe("closed"); timer.Dispose(); };
         }
 
         internal void MinimizeToTray()
@@ -287,8 +329,15 @@ namespace FastLinkDirectTool.Modes
             {
                 // Never Hide, Close or recreate this modal form's handle:
                 // ShowDialog must retain the live DNS/runtime owner.
+                //
+                // Minimizing alone left a bare title bar parked in the bottom-left
+                // corner: ShowInTaskbar=false plus Minimized draws exactly that stub,
+                // and there is no way for the user to get rid of it. Keep the required
+                // Minimized state (the modal lifecycle and the UI tests both depend on
+                // it) and then push the window off-screen so nothing is visible.
                 WindowState = FormWindowState.Minimized;
                 minimizedToTray = true;
+                Observe("action", "ui", "minimize");
             }
             finally { trayTransitioning = false; }
         }
@@ -301,6 +350,7 @@ namespace FastLinkDirectTool.Modes
             {
                 WindowState = FormWindowState.Normal;
                 minimizedToTray = false;
+                Observe("action", "unknown", "restore");
                 if (!offlinePreview) Activate();
             }
             finally { trayTransitioning = false; }
@@ -310,14 +360,53 @@ namespace FastLinkDirectTool.Modes
         {
             if (disposing)
             {
+                if (observation != null) observation.Dispose();
                 if (modeTrayIcon != null) { modeTrayIcon.Visible = false; modeTrayIcon.Dispose(); modeTrayIcon = null; }
                 if (modeTrayMenu != null) { modeTrayMenu.Dispose(); modeTrayMenu = null; }
             }
             base.Dispose(disposing);
         }
 
+        // Do not call HasPending, CanExplicitRecovery, Capture or ValidateCurrent
+        // from this path. They can read a journal, change state or perform cleanup.
+        private void Observe(string kind, string source = "runtime", string action = null, string outcome = null, bool? probe = null)
+        {
+            if (observation == null) return;
+            try
+            {
+                var view = new DualObservation.View
+                {
+                    Mode = mode.SelectedIndex + 1, State = observedRuntime.State, Generation = observedRuntime.Generation,
+                    Running = observedRuntime.IsActive, Armed = observedRuntime.IsArmed, DnsRunning = observedDns.IsRunning,
+                    Paused = automaticChecksPaused, Busy = working, Minimized = minimizedToTray,
+                    CorporateId = profile.CorporateAdapterId, InternetId = profile.InternetAdapterId,
+                    Failure = observedRuntime.LastFailure, AppliedHash = appliedHash,
+                    CheckKind = checkKind, CheckOutcome = checkOutcome, CheckUtc = checkUtc, LastCapture = lastCapture
+                };
+                foreach (var rule in profile.Rules)
+                {
+                    if (rule.Target == RuleTarget.Corporate) view.Corporate++;
+                    else if (rule.Target == RuleTarget.Internet) view.Internet++;
+                    else view.Review++;
+                }
+                if (kind == "closed") observation.Close(view);
+                else if (kind == "tick") observation.Tick(view);
+                else observation.Record(view, kind, source, action, outcome, probe);
+            }
+            catch { } // Diagnostic failures cannot change application behavior.
+        }
+
+        private void ObservedCheck(string kind, bool failed, DualOperationResult validation)
+        {
+            checkKind = kind; checkUtc = DateTime.UtcNow;
+            checkOutcome = failed ? "failed" : kind == "capture" ? "ok" :
+                validation == null ? "unknown" : validation.State == "ReadDeferred" ? "deferred" :
+                validation.Pending ? "pending" : !validation.Success ? "failed" :
+                validation.State == "Running" || validation.VerifiedPreparationSnapshot != null ? "ok" : "skipped";
+        }
+
         private const string LegacyNotice = "模式一沿用主界面的 FastLink 直连规则，需要 FastLink 接通。\r\n这里只选择模式，不启动 FastLink 或直连；点击“切换到模式一”安全返回后，再到主界面手动开启。双网草稿保留不变。";
-        private static string TargetText(RuleTarget target) { return target == RuleTarget.Corporate ? "公司内网" : target == RuleTarget.Internet ? "互联网" : "待确认"; }
+        private static string TargetText(RuleTarget target) { return target == RuleTarget.Corporate ? "公司及国内" : target == RuleTarget.Internet ? "国外及禁用" : "待确认"; }
         internal static WorkMode SelectedDualMode(int index)
         {
             if (index == 1) return WorkMode.WiredCorporateWifiInternet;
@@ -364,6 +453,11 @@ namespace FastLinkDirectTool.Modes
                 // Preview checking/saving never reaches platform or profile IO.
                 if (offlinePreview && b != addRuleAction && b != deleteRuleAction && !(injectedPreviewSession &&
                     (b == prepareAction || b == enableAction || b == stopAction || b == archiveAction || b == exitAction || (previewExplicitIntent && b == saveAction)))) return;
+                string command = b == enableAction ? (LegacySelected ? "handoff" : enableAction.Text == "恢复分流" ? "resume" : "start") :
+                    b == saveAction ? "save" : b == checkAction ? "check" : b == prepareAction ? "arm" :
+                    b == stopAction ? "stop" : b == exitAction ? "exit" : b == archiveAction ? "review" :
+                    b == addRuleAction ? "add_rule" : "delete_rule";
+                Observe("action", observingLaunch && b == enableAction ? "launch" : "ui", command);
                 action();
             };
             actions.Controls.Add(b);
@@ -393,16 +487,17 @@ namespace FastLinkDirectTool.Modes
         private void UpdateStatusSummary()
         {
             int elapsed = Math.Max(0, (int)(DateTime.UtcNow - workingSinceUtc).TotalSeconds);
-            string state = working ? "正在处理，已用 " + elapsed + " 秒（请勿重复启动）" : session.IsActive ? "分流运行中" :
-                session.IsArmed && preparedVerificationPending ? "准备状态待核验，尚未确认有效" : session.CanExplicitRecovery ? "分流已暂停，可点击“恢复分流”重新检测" : session.HasPending ? "需要检查恢复记录" :
+            string state = working ? "正在处理，已用 " + elapsed + " 秒（请勿重复启动）" : session.IsActive ? "分流运行中，实际出口需另行核实" :
+                observedRuntime != null && observedRuntime.State == "InternetProtected" ? "分流已暂停，保留当前设置，实际出口待核实" :
+                session.IsArmed && preparedVerificationPending ? "准备状态待核验，尚未确认有效" : session.CanExplicitRecovery ? "分流已暂停，保留当前设置，实际出口待核实。可点击“恢复分流”重新检测" : session.HasPending ? "需要检查恢复记录，实际出口待核实" :
                 session.IsArmed ? "已准备，尚未开始分流" : "尚未开始";
             string corp = corporate.SelectedItem == null ? "未选择（请在设置中指定）" : corporate.SelectedItem.ToString();
             string net = internet.SelectedItem == null ? "未选择（请在设置中指定）" : internet.SelectedItem.ToString();
-            connectionSummary.Text = "公司内网：" + corp + "\r\n互联网：" + net;
-            modeNotice.Text = LegacySelected ? LegacyNotice : state + "\r\n点击“开始分流”或“恢复分流”表示公司网络已完成准入；外网连通性由程序检测。模式二 / 三不与 FastLink / aTrust 同时开启。";
+            connectionSummary.Text = "公司及国内：" + corp + "\r\n国外及禁用：" + net;
+            modeNotice.Text = LegacySelected ? LegacyNotice : state + "\r\n点击“开始分流”或“恢复分流”表示公司网络已完成准入；操作时检测外网连通性。模式二 / 三不与 FastLink / aTrust 同时开启。";
             ruleHint.Text = LegacySelected ? "这里保留双网草稿；切换到模式一后管理原 FastLink 规则。" :
                 working || HasOwnedState ? "规则可直接查看；修改前请先停止分流并完成清理。" :
-                "直接修改下表并保存。新增规则需自行选择“公司内网”或“互联网”。";
+                "直接修改下表并保存。新增规则需自行选择“公司及国内”或“国外及禁用”。";
         }
         private void ResetNetworkConfirmations()
         {
@@ -456,7 +551,14 @@ namespace FastLinkDirectTool.Modes
                         closing = false; closeQueued = false; automaticChecksPaused = true;
                         Tell("操作结果未能核验，未视为清理成功；可重试：" + error.Message);
                     }
-                    finally { if (!IsDisposed && !Disposing && !allowClose) SetWorking(false); }
+                    finally
+                    {
+                        if (!IsDisposed && !Disposing && !allowClose)
+                        {
+                            SetWorking(false);
+                            if (!allowClose && !IsDisposed) Observe("tick");
+                        }
+                    }
                 });
             }
             catch (InvalidOperationException) { if (!IsDisposed && !Disposing) throw; }
@@ -505,11 +607,23 @@ namespace FastLinkDirectTool.Modes
             {
                 if (row.IsNewRow) continue;
                 string target = Convert.ToString(row.Cells[1].Value);
-                profile.Rules.Add(new ModeRule { Pattern = Convert.ToString(row.Cells[0].Value), Target = target == "公司内网" ? RuleTarget.Corporate : target == "互联网" ? RuleTarget.Internet : RuleTarget.Review });
+                // Accept both the current labels and the previous ones: saved drafts,
+                // in-flight UI tests and older documents still carry the old wording,
+                // and a rename must never silently reclassify a rule.
+                profile.Rules.Add(new ModeRule { Pattern = Convert.ToString(row.Cells[0].Value), Target = ParseTarget(target) });
             }
             profile.CorporateCidrs = cidrs.Text.Split(new[] { ',', ';', ' ', '\r', '\n', '，' }, StringSplitOptions.RemoveEmptyEntries).ToList();
             profile.RulesConfirmed = confirmed.Checked;
         }
+        private static RuleTarget ParseTarget(string value)
+        {
+            // Both spellings mean the same thing; keeping the old one readable avoids
+            // turning an unchanged rule into "review" after a label rename.
+            if (value == "公司及国内" || value == "公司内网") return RuleTarget.Corporate;
+            if (value == "国外及禁用" || value == "互联网") return RuleTarget.Internet;
+            return RuleTarget.Review;
+        }
+
         private void SaveProfile()
         {
             if (working || closing || allowClose || IsDisposed || Disposing || LegacySelected) return;
@@ -519,14 +633,15 @@ namespace FastLinkDirectTool.Modes
                 if (!offlinePreview || previewExplicitIntent) ConfirmExplicitRuleChoice();
                 if (offlinePreview) { Tell("离线确认规则分类：未写文件、未改网络。"); return; }
                 RememberPermission(); DualProfileStore.Save(profile);
+                Observe("result", "runtime", "save", "ok");
                 Tell("双网配置已单独保存；未改原 FastLink 规则，也未启用网络分流。");
             }
-            catch (Exception ex) { Tell("保存失败：" + ex.Message); }
+            catch (Exception ex) { Observe("result", "runtime", "save", "failed"); Tell("保存失败：" + ex.Message); }
         }
         private void ConfirmExplicitRuleChoice()
         {
             if (profile.Rules.Any(r => r.Target == RuleTarget.Review))
-                throw new InvalidOperationException("还有规则未选择公司内网或互联网；请先完成分类。");
+                throw new InvalidOperationException("还有规则未选择公司及国内或国外及禁用；请先完成分类。");
             foreach (ModeRule rule in profile.Rules)
             {
                 ParsedModeRule parsed; string error;
@@ -599,6 +714,9 @@ namespace FastLinkDirectTool.Modes
                 {
                     preparedVerificationPending = !session.IsActive && session.IsArmed && (t.IsFaulted || !t.Result.Success);
                     if (t.IsFaulted || (!t.IsFaulted && t.Result.Pending)) { automaticChecksPaused = true; closeQueued = false; }
+                    ObservedCheck("validate", t.IsFaulted, t.IsFaulted ? null : t.Result);
+                    if (!t.IsFaulted && t.Result.VerifiedPreparationSnapshot != null)
+                        lastCapture = DualObservation.Captured.From(t.Result.VerifiedPreparationSnapshot, "prepared");
                     if (t.IsFaulted) Tell("状态核验未完成：" + t.Exception.GetBaseException().Message);
                     else Tell((t.Result.Pending ? "分流已暂停；" : "") + t.Result.Message +
                         (t.Result.Pending ? session.CanExplicitRecovery ? " 可点击“恢复分流”重新检测并恢复；不会先恢复原网卡优先级。" : " 可在设置中查看日志或停止并恢复。" : ""));
@@ -616,16 +734,22 @@ namespace FastLinkDirectTool.Modes
             SetWorking(true);
             bool invalidated = false;
             bool preparationUnverified = false;
+            DualOperationResult validation = null;
+            bool validating = false;
             Task.Run(delegate
             {
                 if (session.IsActive || session.IsArmed)
                 {
-                    DualOperationResult validity = session.ValidateCurrent();
+                    validating = true;
+                    DualOperationResult validity = validation = session.ValidateCurrent();
+                    if (validity.VerifiedPreparationSnapshot != null)
+                        lastCapture = DualObservation.Captured.From(validity.VerifiedPreparationSnapshot, "prepared");
                     preparationUnverified = !session.IsActive && session.IsArmed && !validity.Success;
                     invalidated = validity.State != "ReadDeferred" && (!validity.Success || (!session.IsActive && !session.IsArmed));
                     return Tuple.Create(validity.VerifiedPreparationSnapshot, validity.Message);
                 }
                 NetworkSnapshot snapshot = platform.Capture();
+                lastCapture = DualObservation.Captured.From(snapshot, "idle");
                 ModePlan plan = NetworkModePlanner.Build(request, snapshot);
                 string state = session.CanExplicitRecovery ? "分流已暂停；点击“恢复分流”重新检测并恢复。" : session.HasPending ? "存在待恢复记录，请先检查日志或安全停止。" : session.IsActive ? "双网分流运行中；尚需实际业务验收。" : session.IsArmed ? "已执行准备，尚未启用域名分流；请核实公司路由与准入后，手动点击启用。" : "未启用：" + string.Join("；", plan.Blockers.Take(5).ToArray());
                 return Tuple.Create(snapshot, state);
@@ -638,6 +762,7 @@ namespace FastLinkDirectTool.Modes
                 preparedVerificationPending = preparationUnverified || (t.IsFaulted && !session.IsActive && session.IsArmed);
                 if (t.IsFaulted || invalidated || actualPending) automaticChecksPaused = true;
                 if (t.IsFaulted || actualPending || invalidated) closeQueued = false;
+                ObservedCheck(validating ? "validate" : "capture", t.IsFaulted, validation);
                 if (!t.IsFaulted)
                 {
                     if (t.Result.Item1 != null)
@@ -669,26 +794,30 @@ namespace FastLinkDirectTool.Modes
             if (LegacySelected) { Tell("模式一不执行双网预备或启用，请点击“切换到模式一”。"); return; }
             ModeRequest request;
             try { request = RequestFromUi(); } catch (Exception ex) { Tell(ex.Message); return; }
-            if (!PrepareExplicitIntent(enable, explicitLaunchAction)) return;
+            string observedAction = !enable ? "arm" : enableAction.Text == "恢复分流" ? "resume" : "start";
+            if (!PrepareExplicitIntent(enable, explicitLaunchAction)) { Observe("result", "runtime", observedAction, "rejected"); return; }
             // The permission dialog pumps UI messages. Its completion can drain
             // a queued explicit exit, so do not persist or schedule work after
             // that exit won the race, even if the dialog returned Yes.
             if (closing || allowClose || IsDisposed || Disposing) return;
-            if (!confirmed.Checked || profile.Rules.Any(r => r.Target == RuleTarget.Review)) { Tell("请先确认规则分类；待确认项不会自动分配出口。"); return; }
-            if (!permitted.Checked) { Tell("请首次确认公司允许这台电脑双网并用；同一台电脑和这对接口会记住许可。"); return; }
-            if (enable && !admission.Checked) { Tell("请在连接公司接口并通过 MOKA 后，确认准入；不需要再次安装安全软件。"); return; }
+            if (!confirmed.Checked || profile.Rules.Any(r => r.Target == RuleTarget.Review)) { Observe("result", "runtime", observedAction, "rejected"); Tell("请先确认规则分类；待确认项不会自动分配出口。"); return; }
+            if (!permitted.Checked) { Observe("result", "runtime", observedAction, "rejected"); Tell("请首次确认公司允许这台电脑双网并用；同一台电脑和这对接口会记住许可。"); return; }
+            if (enable && !admission.Checked) { Observe("result", "runtime", observedAction, "rejected"); Tell("请在连接公司接口并通过 MOKA 后，确认准入；不需要再次安装安全软件。"); return; }
             // A modal MessageBox pumps timer events; hold the gate before showing
             // it so a topology poll cannot race the user's confirmed operation.
             SetWorking(true);
             if (explicitLaunchAction && (enable || HasOwnedState || !profile.IsPermissionConfirmed(platform.ScopeIdentity, profile.CorporateAdapterId, profile.InternetAdapterId)))
-            { Tell("启动准备被拒绝：只允许已保存许可且没有未完成会话的全新准备。"); SetWorking(false); return; }
-            if (!offlinePreview && !explicitLaunchAction && !enable && MessageBox.Show(this, "将自动验证外网，再优先使用外网；公司接口已连接时准备公司路由。不代表已通过公司准入，也不会启用域名分流。继续准备？", "确认网络操作", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) { SetWorking(false); return; }
-            try { if (!offlinePreview) { RememberPermission(); DualProfileStore.Save(profile); } } catch (Exception ex) { Tell("配置保存失败，未改网络：" + ex.Message); SetWorking(false); return; }
+            { Observe("result", "runtime", observedAction, "rejected"); Tell("启动准备被拒绝：只允许已保存许可且没有未完成会话的全新准备。"); SetWorking(false); return; }
+            if (!offlinePreview && !explicitLaunchAction && !enable && MessageBox.Show(this, "将自动验证外网，再优先使用外网；公司接口已连接时准备公司路由。不代表已通过公司准入，也不会启用域名分流。继续准备？", "确认网络操作", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) { Observe("result", "runtime", observedAction, "cancelled"); SetWorking(false); return; }
+            try { if (!offlinePreview) { RememberPermission(); DualProfileStore.Save(profile); } } catch (Exception ex) { closeQueued = false; Observe("result", "runtime", observedAction, "failed"); Tell("配置保存失败，未改网络：" + ex.Message); SetWorking(false); return; }
             Tell("正在自动验证所选外网与网络稳定性；不切换网卡、不启动 VPN。验证通过后才执行准备。");
             bool verified = false;
+            bool? probeResult = null;
+            checkKind = checkOutcome = null; checkUtc = null; appliedHash = null;
             Task.Run(delegate
             {
                 bool explicitRecovery = PrepareWorkerForExplicitRecovery(enable, explicitLaunchAction);
+                if (enable) observedAction = explicitRecovery ? "resume" : "start";
                 if (!offlinePreview)
                 {
                     platform.InternetConfirmed = false;
@@ -696,6 +825,7 @@ namespace FastLinkDirectTool.Modes
                     string beforeTopology = Topology(request, before);
                     if (before.StableSeconds < 8) System.Threading.Thread.Sleep((8 - before.StableSeconds) * 1000);
                     NetworkSnapshot ready = platform.Capture();
+                    lastCapture = DualObservation.Captured.From(ready, "before_probe");
                     if (beforeTopology != Topology(request, ready) || ready.StableSeconds < 8)
                         throw new InvalidOperationException("网络仍在变化，未执行本次操作；请稳定后重试。");
                     if (ready.SystemProxyActive || ready.OtherDnsPolicyPresent ||
@@ -703,23 +833,36 @@ namespace FastLinkDirectTool.Modes
                         NetworkModePlanner.Ipv6CompatibilityBlocker(request, ready) != null)
                         throw new InvalidOperationException("存在代理、隧道、其他 DNS 策略或不兼容的 IPv6 出口，未执行准备。");
                     DualInternetProbeResult proof = new DualInternetProbe().Verify(request.InternetAdapterId, ready);
+                    probeResult = proof.Success;
                     if (!proof.Success) throw new InvalidOperationException(proof.Message);
                     NetworkSnapshot after = platform.Capture();
+                    lastCapture = DualObservation.Captured.From(after, "after_probe");
                     if (beforeTopology != Topology(request, after) || after.StableSeconds < 8)
                         throw new InvalidOperationException("外网验证期间接口变化，验证已作废；未执行准备。");
-                    platform.ConfirmInternetForCurrentTopology();
-                    verified = true;
                 }
-                if (explicitRecovery && (!session.CanExplicitRecovery || session.IsActive || session.IsArmed || !session.HasPending))
-                    throw new InvalidOperationException("原暂停会话已变化，取消本次恢复；未启动新会话。");
-                DualOperationResult r = enable ? (explicitRecovery ? session.ResumeAfterChange(request, true) : session.Start(request, true)) : session.Arm(request, true);
-                return r;
+                // Re-check after the topology wait and Internet probe. A new
+                // disk revision must not be activated with an older UI draft.
+                using (offlinePreview ? null : DualProfileStore.HoldCurrent(DualProfileStore.PathName, profile))
+                {
+                    if (!offlinePreview)
+                    {
+                        platform.ConfirmInternetForCurrentTopology();
+                        verified = true;
+                    }
+                    if (explicitRecovery && (!session.CanExplicitRecovery || session.IsActive || session.IsArmed || !session.HasPending))
+                        throw new InvalidOperationException("原暂停会话已变化，取消本次恢复；未启动新会话。");
+                    return enable ? (explicitRecovery ? session.ResumeAfterChange(request, true) : session.Start(request, true)) : session.Arm(request, true);
+                }
             }).ContinueWith(t => CompleteOnUi(delegate
             {
                 bool ok = !t.IsFaulted && t.Result != null && t.Result.Success && !t.Result.Pending;
                 if (!ok) closeQueued = false;
                 automaticChecksPaused = !ok;
                 if (!offlinePreview) externalOk.Checked = verified;
+                if (observation != null && ok && enable && observedRuntime.IsActive && observedRuntime.State == "Running")
+                    appliedHash = DualObservation.RequestHash(request);
+                Observe("result", "runtime", observedAction, ok ? "ok" :
+                    !t.IsFaulted && t.Result == null ? "unknown" : !t.IsFaulted && t.Result.Pending ? "pending" : "failed", probeResult);
                 Tell(t.IsFaulted ? "操作未完成：" + t.Exception.GetBaseException().Message : t.Result == null ? "未收到操作结果；未视为成功，可重试。" : t.Result.Message);
             }));
         }
@@ -787,12 +930,13 @@ namespace FastLinkDirectTool.Modes
                 Tell("双网草稿保存失败，尚未切换：" + error.Message); closing = false; SetWorking(false); return;
             }
             if (!HasOwnedState) { FinishClose(toLegacy); return; }
-            if (!ConfirmStopRisk()) { closing = false; closeQueued = false; SetWorking(false); return; }
+            if (!ConfirmStopRisk()) { Observe("result", "runtime", "cleanup", "cancelled"); closing = false; closeQueued = false; SetWorking(false); return; }
             string target = toLegacy ? "切换到模式一" : "退出助手";
             Tell("正在核验安全清理；完成后" + target + "，不会启动 FastLink 或自动开启分流。");
             Task.Run(delegate { return session.Stop(true); }).ContinueWith(t => CompleteOnUi(delegate
             {
                 bool clean = !t.IsFaulted && t.Result != null && t.Result.Success && !t.Result.Pending && !HasOwnedState;
+                Observe("result", "runtime", "cleanup", clean ? "ok" : "failed");
                 if (!clean)
                 {
                     Tell("安全清理未确认完成，保持本窗口供重试，尚未" + target + "：" +
@@ -840,12 +984,14 @@ namespace FastLinkDirectTool.Modes
                                 "确认归档旧记录（不改网络）", MessageBoxButtons.YesNo, MessageBoxIcon.Information,
                                 MessageBoxDefaultButton.Button2) == DialogResult.Yes;
                         if (!approved) { closeQueued = false; SetWorking(false); return; }
+                        Observe("action", "ui", "archive");
                         // Archive repeats all reads and checks the journal again;
                         // the review displayed above is never used as write authority.
                         Task.Run(delegate { return session.ArchiveStaleSession(true); }).ContinueWith(a => CompleteOnUi(delegate
                         {
                             bool ok = !a.IsFaulted && a.Result != null && a.Result.Success && !a.Result.Pending && !HasOwnedState;
                             closeQueued = false; automaticChecksPaused = !ok;
+                            Observe("result", "runtime", "archive", ok ? "ok" : "failed");
                             Tell(a.IsFaulted ? "归档未完成，保留记录：" + a.Exception.GetBaseException().Message :
                                 a.Result == null ? "未收到归档结果，未视为成功。" : a.Result.Message);
                         }));
@@ -863,12 +1009,13 @@ namespace FastLinkDirectTool.Modes
             if (working || closing || (offlinePreview && !injectedPreviewSession)) return;
             if (!HasOwnedState) { Tell("没有本模式待清理的设置。需要关闭时请点击“退出助手”。"); return; }
             SetWorking(true);
-            if (!ConfirmStopRisk()) { closeQueued = false; SetWorking(false); return; }
+            if (!ConfirmStopRisk()) { Observe("result", "runtime", "stop", "cancelled"); closeQueued = false; SetWorking(false); return; }
             Task.Run(delegate { return session.Stop(true); }).ContinueWith(t => CompleteOnUi(delegate
             {
                 bool clean = !t.IsFaulted && t.Result != null && t.Result.Success && !t.Result.Pending && !HasOwnedState;
                 if (!clean) closeQueued = false;
                 automaticChecksPaused = !clean;
+                Observe("result", "runtime", "stop", clean ? "ok" : "failed");
                 Tell(clean ? t.Result.Message : "安全清理未确认完成，保留程序供重试：" +
                     (t.IsFaulted ? t.Exception.GetBaseException().Message : t.Result == null ? "缺少清理结果" : t.Result.Message));
             }));

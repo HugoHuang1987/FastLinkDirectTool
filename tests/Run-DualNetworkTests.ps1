@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string[]]$Suite = @('DualNetworkRuntime','DualNetworkWindows','DualNetworkDns','DualRuleMigration','DualModeUi','DualInternetProbe'), [switch]$WorkerTests)
+param([string[]]$Suite = @('DualNetworkRuntime','DualNetworkWindows','DualNetworkDns','DualRuleMigration','DualModeUi','DualInternetProbe','DualObservation'), [switch]$WorkerTests)
 $ErrorActionPreference = 'Stop'
 if ($WorkerTests -and $Suite -contains 'DualNetworkWindows' -and $Suite -notcontains 'DualPowerShellWorkerRecovery') {
     $Suite += 'DualPowerShellWorkerRecovery'
@@ -13,7 +13,7 @@ $dir = Join-Path $parent $leaf
 New-Item -ItemType Directory -Path $dir |Out-Null
 try {
     foreach($s in $Suite) {
-        if($s -notin @('DualNetworkRuntime','DualNetworkWindows','DualNetworkDns','DualRuleMigration','DualModeUi','DualInternetProbe','DualPowerShellWorkerRecovery')){throw 'Unknown test suite'}
+        if($s -notin @('DualNetworkRuntime','DualNetworkWindows','DualNetworkDns','DualRuleMigration','DualModeUi','DualInternetProbe','DualObservation','DualPowerShellWorkerRecovery')){throw 'Unknown test suite'}
         $test = Join-Path $PSScriptRoot ($s + 'Tests.cs')
         if(-not(Test-Path -LiteralPath $test)){throw ('Test file not ready: '+$test)}
         $out = Join-Path $dir ($s + '.exe')
