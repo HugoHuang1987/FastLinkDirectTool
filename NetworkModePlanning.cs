@@ -47,6 +47,9 @@ namespace FastLinkDirectTool.Modes
         public bool? TunnelOwnsDefaultRoute { get; set; }
         public bool CleanupPending { get; set; }
         public bool OtherDnsPolicyPresent { get; set; }
+        // Internal and transient. Windows always supplies this field, including
+        // an empty string for inconclusive readback. Null is a legacy test backend.
+        internal string OwnedPolicyProof { get; set; }
         public bool CorporateAdmissionVerified { get; set; }
         public bool DualConnectionAllowed { get; set; }
         public bool InternetReachabilityVerified { get; set; }

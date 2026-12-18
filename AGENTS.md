@@ -1,12 +1,6 @@
 # FastLink direct helper engineering rules
 
-## Authoritative source location (2026-12-11)
-
-- The active source repository is `D:\AIWorkspace\projects\FastLinkDirectTool`. Perform future source edits, Git operations and builds here, even if a resumed chat still starts in the old C-drive parent directory.
-- `C:\Users\shaqu\Documents\辅助工具\FastLinkDirectTool` is the retained pre-migration compatibility copy, not a second development master. Do not synchronize edits back to it.
-- Keep the installed application at `C:\Program Files\FastLinkDirectTool` and per-user runtime data in `%LOCALAPPDATA%\FastLinkDirectTool`. Source migration does not authorize deployment, restart, network changes or scheduler changes.
-- Use explicit build/test output paths under `D:\AIWorkspace\tasks\<task-name>`; historical evidence under the old parent `codex_tasks` remains in place. Do not move Codex chats, internal databases, profiles or caches as part of project maintenance.
-- Migration verification is recorded in `D:\AIWorkspace\tasks\2026-12-11-fastlink-code-migration`.
+Keep the working tree separate from the installed application. Use a separate folder for build outputs and test evidence. Never publish local profiles or runtime data.
 
 - Preserve the user's FastLink process, Wi-Fi connection and credentials. Keep automatic FastLink restart off unless the user explicitly enables it.
 - Never stop the DNS listener or replace a running helper while helper-owned NRPT rules may still reference it. Check exit status, timeout and actual rule readback before proceeding; only remove rules with this tool's ownership marker.

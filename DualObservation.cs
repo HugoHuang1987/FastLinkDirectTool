@@ -143,10 +143,42 @@ namespace FastLinkDirectTool.Modes
         private Sample previous;
         private long sequence, dropped, nextSample, retryAfter, addressSignal;
         private int inFlight, disposed;
-        private bool watchingPower, watchingSession, watchingNetwork;
-        private string lastAction, lastSource, lastResult, lastResultAction;
-        private DateTime? lastActionUtc, lastResultUtc;
-        private bool? lastProbe;
+        private bool watchingPower, watchingSession, watchingNetwork, watchingEnding, watchingEnded;
+        private const string EndSignals = "session_ending_logoff session_ending_shutdown session_ended_logoff session_ended_shutdown windows_close_requested";
+        private const string Signals = "power_suspend power_resume lock unlock remote_connect remote_disconnect " + EndSignals;
+        private const string CleanupStages = "begin journal nrpt_removed nrpt_verified listener_checked listener_stopped routes_removed routes_verified metrics_restored priority_kept finished interrupted";
+
+        // UI, Windows and runtime callbacks can overlap. Publish each related
+        // group of fields as a single reference so readers never mix two events.
+        private sealed class Activity
+        {
+            internal string Action, Source, Outcome;
+            internal DateTime Utc;
+            internal bool? Probe;
+        }
+        private volatile Activity lastAction, lastResult;
+
+        private sealed class Marker
+        {
+            internal readonly long Sequence, Generation;
+            internal readonly string Code;
+            internal readonly DateTime Utc;
+            internal Marker(long sequence, string code, long generation, DateTime utc)
+            { Sequence = sequence; Code = code; Generation = generation; Utc = utc; }
+        }
+        private Marker lastCleanup, lastSystem;
+
+        private static bool Remember(ref Marker slot, Marker value)
+        {
+            // A preempted older callback must not replace a newer signal.
+            Marker prior;
+            do
+            {
+                prior = Volatile.Read(ref slot);
+                if (prior != null && prior.Sequence >= value.Sequence) return false;
+            } while (Interlocked.CompareExchange(ref slot, value, prior) != prior);
+            return true;
+        }
 
         internal DualObservation() : this(Collect, row => Append(
             Path.Combine(DualProfileStore.DirectoryPath, "dual-observations.jsonl"), row, 5 * 1024 * 1024),
@@ -164,6 +196,8 @@ namespace FastLinkDirectTool.Modes
             if (disposed != 0) return;
             try { if (!watchingPower) { SystemEvents.PowerModeChanged += OnPower; watchingPower = true; } } catch { }
             try { if (!watchingSession) { SystemEvents.SessionSwitch += OnSession; watchingSession = true; } } catch { }
+            try { if (!watchingEnding) { SystemEvents.SessionEnding += OnSessionEnding; watchingEnding = true; } } catch { }
+            try { if (!watchingEnded) { SystemEvents.SessionEnded += OnSessionEnded; watchingEnded = true; } } catch { }
             try { if (!watchingNetwork) { NetworkChange.NetworkAddressChanged += OnNetwork; watchingNetwork = true; } } catch { }
         }
 
@@ -179,6 +213,17 @@ namespace FastLinkDirectTool.Modes
             if (args.Reason == SessionSwitchReason.RemoteConnect) Signal("remote_connect");
             if (args.Reason == SessionSwitchReason.RemoteDisconnect) Signal("remote_disconnect");
         }
+        // Observation only. An ending request can be cancelled by others.
+        internal void OnSessionEnding(object sender, SessionEndingEventArgs args)
+        {
+            if (args.Reason == SessionEndReasons.Logoff) Signal("session_ending_logoff");
+            if (args.Reason == SessionEndReasons.SystemShutdown) Signal("session_ending_shutdown");
+        }
+        internal void OnSessionEnded(object sender, SessionEndedEventArgs args)
+        {
+            if (args.Reason == SessionEndReasons.Logoff) Signal("session_ended_logoff");
+            if (args.Reason == SessionEndReasons.SystemShutdown) Signal("session_ended_shutdown");
+        }
         // Coalesce Windows notification bursts. An OS notification does not tell
         // us WHO made a change or whether the selected network actually changed.
         private void OnNetwork(object sender, EventArgs args) { AddressSignal(); }
@@ -189,8 +234,15 @@ namespace FastLinkDirectTool.Modes
 
         internal void Signal(string kind)
         {
+            if (Volatile.Read(ref disposed) != 0 || kind == null || Code(kind, Signals) == "unknown") return;
             if (kind == "power_resume" || kind == "unlock") Interlocked.Exchange(ref nextSample, 0);
             Publish(latest, kind, "system", null, null, null, false);
+        }
+
+        internal void CleanupProgress(string stage, long generation)
+        {
+            if (Volatile.Read(ref disposed) != 0 || stage == null || Code(stage, CleanupStages) == "unknown") return;
+            Publish(latest, "cleanup_progress", "runtime", null, null, null, false, stage, generation);
         }
 
         // Called by the existing UI timer, including while minimized or paused.
@@ -213,29 +265,62 @@ namespace FastLinkDirectTool.Modes
             latest = view;
             if (kind == "action")
             {
-                lastAction = action; lastSource = source; lastActionUtc = utcNow();
+                lastAction = new Activity { Action = action, Source = source, Utc = utcNow() };
             }
             if (kind == "result")
             {
-                lastResultAction = action; lastResult = outcome; lastResultUtc = utcNow(); lastProbe = probe;
+                lastResult = new Activity { Action = action, Outcome = outcome, Utc = utcNow(), Probe = probe };
                 if (action == "save" || action == "start" || action == "resume" || action == "arm")
                     Interlocked.Exchange(ref nextSample, 0);
             }
-            Publish(view, kind, source, action, outcome, probe, kind == "opened");
+            Publish(view, Code(kind, "opened closed state heartbeat action result"), source, action, outcome, probe, kind == "opened");
         }
 
         // One publication total (queued OR writing). A stuck OS call / slow disk
         // can lose observations, never enqueue work or block a network change.
         // Consecutive clicks/results are also echoed by the next successful row.
-        private void Publish(View view, string kind, string source, string action, string outcome, bool? probe, bool sample)
+        private void Publish(View view, string kind, string source, string action, string outcome, bool? probe, bool sample,
+            string cleanupStage = null, long generation = 0)
         {
-            if (view == null || Volatile.Read(ref disposed) != 0) return;
+            if (Volatile.Read(ref disposed) != 0) return;
             long seq = Interlocked.Increment(ref sequence);
-            if (Interlocked.CompareExchange(ref inFlight, 1, 0) != 0) { Interlocked.Increment(ref dropped); return; }
+            Marker signal = null;
+            if (cleanupStage != null || (kind != null && Code(kind, EndSignals) != "unknown"))
+            {
+                try
+                {
+                    signal = new Marker(seq, cleanupStage ?? kind, generation, utcNow());
+                    if (!(cleanupStage != null ? Remember(ref lastCleanup, signal) : Remember(ref lastSystem, signal)))
+                    { Interlocked.Increment(ref dropped); return; }
+                }
+                catch { Interlocked.Increment(ref dropped); return; }
+            }
+            if (view == null || Interlocked.CompareExchange(ref inFlight, 1, 0) != 0)
+            { Interlocked.Increment(ref dropped); return; }
             try
             {
-                DateTime timestamp = utcNow();
+                Marker cleanup = Volatile.Read(ref lastCleanup), system = Volatile.Read(ref lastSystem);
+                if (Volatile.Read(ref disposed) != 0 || (signal != null && signal != cleanup && signal != system))
+                {
+                    Interlocked.Increment(ref dropped);
+                    Volatile.Write(ref inFlight, 0);
+                    return;
+                }
+                DateTime timestamp = signal == null ? utcNow() : signal.Utc;
                 var row = Row(view, timestamp, seq, kind, source, action, outcome, probe);
+                // The UI view can predate cleanup. Only these dedicated fields
+                // describe progress, including when a write was already in flight.
+                if (cleanup != null)
+                {
+                    row["cleanup_stage"] = cleanup.Code;
+                    row["cleanup_utc"] = Utc(cleanup.Utc);
+                    row["cleanup_generation"] = cleanup.Generation;
+                }
+                if (system != null)
+                {
+                    row["last_system_event"] = system.Code;
+                    row["last_system_utc"] = Utc(system.Utc);
+                }
                 if (submit(delegate
                 {
                     try
@@ -243,7 +328,7 @@ namespace FastLinkDirectTool.Modes
                         Sample current = sample ? AddSample(row, view) : null;
                         write(row);
                         if (current != null) previous = current;
-                        published = view;
+                        if (signal == null) published = view;
                     }
                     catch { Interlocked.Increment(ref dropped); }
                     finally { Volatile.Write(ref inFlight, 0); }
@@ -267,13 +352,14 @@ namespace FastLinkDirectTool.Modes
             string source, string action, string outcome, bool? probe)
         {
             var failure = v.Failure; var capture = v.LastCapture;
+            Activity click = lastAction, result = lastResult;
             const string actions = "start resume arm save stop exit handoff check review archive add_rule delete_rule edit_rule select_mode select_adapter minimize restore settings cleanup";
             const string sources = "ui runtime launch system unknown";
             const string outcomes = "ok failed pending deferred unknown skipped cancelled rejected";
             return new Dictionary<string, object> {
                 { "schema", 1 }, { "timestamp_utc", Utc(time) }, { "process_id", pid }, { "session_id", sessionId },
                 { "seq", seq }, { "dropped_total", Interlocked.Read(ref dropped) },
-                { "event", Code(kind, "opened closed heartbeat state action result power_suspend power_resume lock unlock remote_connect remote_disconnect") },
+                { "event", Code(kind, "opened closed heartbeat state action result cleanup_progress " + Signals) },
                 { "source", Code(source, sources) }, { "action", Code(action, actions) }, { "outcome", Code(outcome, outcomes) },
                 { "mode", v.Mode }, { "state", Code(v.State, "Idle Running Armed Prepared WaitingForCorporate RecoveryRequired InternetProtected CleanupPending PreparedInvalidated Preparing Starting") },
                 { "state_utc", Utc(v.StateUtc) }, { "capture_utc", capture == null ? null : Utc(capture.Utc) },
@@ -292,10 +378,13 @@ namespace FastLinkDirectTool.Modes
                 { "last_failure_stage", failure == null ? null : Code(failure.Stage, Stages) },
                 { "last_failure_code", failure == null ? null : Code(failure.Code, Codes) },
                 { "last_failure_utc", failure == null ? null : Utc(failure.Utc) },
-                { "last_action", Code(lastAction, actions) }, { "last_action_source", Code(lastSource, sources) },
-                { "last_action_utc", Utc(lastActionUtc) }, { "last_result_action", Code(lastResultAction, actions) },
-                { "last_result", Code(lastResult, outcomes) }, { "last_result_utc", Utc(lastResultUtc) },
-                { "last_result_probe_success", lastProbe }
+                { "last_action", click == null ? null : Code(click.Action, actions) },
+                { "last_action_source", click == null ? null : Code(click.Source, sources) },
+                { "last_action_utc", click == null ? null : Utc(click.Utc) },
+                { "last_result_action", result == null ? null : Code(result.Action, actions) },
+                { "last_result", result == null ? null : Code(result.Outcome, outcomes) },
+                { "last_result_utc", result == null ? null : Utc(result.Utc) },
+                { "last_result_probe_success", result == null ? (bool?)null : result.Probe }
             };
         }
 
@@ -328,6 +417,7 @@ namespace FastLinkDirectTool.Modes
                 ? (bool?)(view.AppliedHash == value.SavedRequestHash) : null;
             row["address_signal_utc"] = signal == 0 ? null : Utc(new DateTime(signal, DateTimeKind.Utc));
             row["watching_network"] = watchingNetwork; row["watching_power"] = watchingPower; row["watching_session"] = watchingSession;
+            row["watching_session_ending"] = watchingEnding; row["watching_session_ended"] = watchingEnded;
             bool? networkChanged = previous == null || previous.NetworkHash == null || value.NetworkHash == null
                 ? (bool?)null : previous.NetworkHash != value.NetworkHash;
             bool? profileChanged = previous == null || previous.ProfileRead == "unavailable" || value.ProfileRead == "unavailable"
@@ -491,6 +581,8 @@ namespace FastLinkDirectTool.Modes
             if (Interlocked.Exchange(ref disposed, 1) != 0) return;
             if (watchingPower) try { SystemEvents.PowerModeChanged -= OnPower; } catch { }
             if (watchingSession) try { SystemEvents.SessionSwitch -= OnSession; } catch { }
+            if (watchingEnding) try { SystemEvents.SessionEnding -= OnSessionEnding; } catch { }
+            if (watchingEnded) try { SystemEvents.SessionEnded -= OnSessionEnded; } catch { }
             if (watchingNetwork) try { NetworkChange.NetworkAddressChanged -= OnNetwork; } catch { }
         }
     }

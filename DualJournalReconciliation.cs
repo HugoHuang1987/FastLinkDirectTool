@@ -115,6 +115,30 @@ namespace FastLinkDirectTool.Modes
                 return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "");
         }
 
+        private void DeleteVerifiedHandle(string expected)
+        {
+            // As in archive, do not close the verified file and then delete by
+            // path. A sharing violation preserves the journal for a later review.
+            using (SafeFileHandle handle = CreateFile(path, 0x80010000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero))
+            {
+                if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), "无法锁定会话，未删除。");
+                using (FileStream stream = new FileStream(handle, FileAccess.Read))
+                {
+                    DualJournalDocument current = ReadDocument(stream);
+                    if (expected != null) RequireExpected(current, expected);
+                    CheckPath();
+                    IntPtr disposition = Marshal.AllocHGlobal(4);
+                    try
+                    {
+                        Marshal.WriteInt32(disposition, 1);
+                        if (!SetFileInformationByHandle(handle, 4, disposition, 4)) // FileDispositionInfo
+                            throw new Win32Exception(Marshal.GetLastWin32Error(), "无法删除已核验的会话。");
+                    }
+                    finally { Marshal.FreeHGlobal(disposition); }
+                }
+            }
+        }
+
         public string ArchiveVerified(DualJournalDocument expected, DualReconciliationReport evidence)
         {
             lock (sync)
@@ -127,6 +151,7 @@ namespace FastLinkDirectTool.Modes
                     evidence.Scope != expected.Scope || evidence.Generation != expected.Generation ||
                     evidence.Entries == null || evidence.Entries.Count != expected.Entries.Count)
                     throw new InvalidDataException("核对证据与待归档事务不一致，原记录保留。");
+                using (AcquireWriter())
                 using (SafeFileHandle handle = CreateFile(path, 0x80010000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero))
                 {
                     if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), "无法锁定原恢复记录，未归档。");

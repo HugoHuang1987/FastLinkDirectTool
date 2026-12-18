@@ -18,8 +18,8 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using System.Xml;
 
-[assembly: AssemblyVersion("2.6.16.5")]
-[assembly: AssemblyFileVersion("2.6.16.5")]
+[assembly: AssemblyVersion("2.6.16.10")]
+[assembly: AssemblyFileVersion("2.6.16.10")]
 
 namespace FastLinkDirectTool
 {
@@ -3033,7 +3033,11 @@ namespace FastLinkDirectTool
                 else if (!allowExit)
                 {
                     e.Cancel = true;
-                    ExitAndClean();
+                    // Only the active mode owns the live dual-network resources.
+                    // Both windows may receive a Windows close notification.
+                    if (e.CloseReason == CloseReason.WindowsShutDown && activeModeWindow != null)
+                        activeModeWindow.RequestWindowsClose();
+                    else ExitAndClean();
                 }
             };
             FormClosed += delegate

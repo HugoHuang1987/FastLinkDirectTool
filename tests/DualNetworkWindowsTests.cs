@@ -103,6 +103,42 @@ namespace FastLinkDirectTool.Tests
 
         private static void PlatformTests()
         {
+            Test("DNS release needs a valid session and a unique exact success receipt", delegate
+            {
+                Fake f = new Fake();
+                IDualDnsReleaseInspectionPlatform inspection = f.Platform;
+                Throws(delegate { inspection.VerifyDnsRelease(null); });
+                Throws(delegate { inspection.VerifyDnsRelease("foreign"); });
+                Assert(f.Commands.Count == 0, "invalid owner reached the worker");
+                foreach (var bad in new DualCommandResult[] {
+                    null, new DualCommandResult { Output = "" }, Value(null), Value("count=0"),
+                    Value("DNS_RELEASE_CLEAR"), Value("dns_release_clear "), Json(new { Value = true }),
+                    new DualCommandResult { Output = Value("dns_release_clear").Output + "\n" + Value("dns_release_clear").Output },
+                    new DualCommandResult { ExitCode = 1, Output = Value("dns_release_clear").Output } })
+                {
+                    f.Results.Enqueue(bad);
+                    Throws(delegate { inspection.VerifyDnsRelease(Owner); });
+                    Assert(f.Results.Count == 0, "release used a cached result");
+                }
+                f.Results.Enqueue(new DualCommandResult { ExitCode = -1, TimedOut = true, ErrorCode = "worker_timeout:response" });
+                bool unavailable = false;
+                try { inspection.VerifyDnsRelease(Owner); }
+                catch (DualReadUnavailableException) { unavailable = true; }
+                Assert(unavailable, "release timeout lost its read-only classification");
+                f.Results.Enqueue(Value("dns_release_clear"));
+                inspection.VerifyDnsRelease(Owner);
+                f.Results.Enqueue(Value("count=0"));
+                Throws(delegate { inspection.VerifyDnsRelease(Owner); });
+                Assert(f.Results.Count == 0 && f.Commands.Distinct().Count() == 1, "release touched unrelated command paths");
+            });
+            Test("DNS release timing keeps only the fixed operation name", delegate
+            {
+                IDictionary<string, object> window = null;
+                var t = new DualCommandTiming(delegate(IDictionary<string, object> e) { window = e; }, delegate { return 1L; });
+                t.Observe("batch_release.Nrpt", 12, false, false);
+                Assert(window != null && (string)window["command_max_operation"] == "batch_release.Nrpt" &&
+                    ((Dictionary<string, long>)window["operation_error_counts"])["batch_release.Nrpt"] == 1, "release timing lost");
+            });
             Test("batch creation receipts are ordered complete and scoped to a single call", delegate
             {
                 Fake f = new Fake(); f.Capture(); var specs = BatchRoutes();
@@ -176,6 +212,52 @@ namespace FastLinkDirectTool.Tests
                 f.Results.Enqueue(Value(null)); f.Platform.Read(route);
                 f.Results.Enqueue(Value("no_write:existing_nrpt_not_claimed"));
                 Throws(delegate { f.Platform.TryWriteOwnership(route,"metric=1",true); });
+            });
+            Test("archive absence rejects invalid batches before executing and checks the exact receipt", delegate
+            {
+                Fake f=new Fake(); f.Capture();
+                var rules=Enumerable.Range(0,97).Select(i=>{
+                    var rule=Nrpt(); rule.Namespace="host"+i+".example.test"; return BatchEntry(rule,true);
+                }).ToArray();
+                var changed=BatchEntry(Nrpt(),true); changed.Before="present";
+                var foreign=BatchEntry(Nrpt(),true); foreign.Resource.Owner=Owner.Replace("33333333-","44444444-");
+                var route=BatchEntry(Route("192.0.2.1","10.20.0.50/32"),true);
+                foreach(var invalid in new[]{new DualJournalEntry[0],rules,new[]{rules[0],rules[0]},new[]{changed},
+                    new[]{foreign},new[]{route,rules[0]},new[]{BatchEntry(Metric(),true)}})
+                    Throws(delegate { f.Platform.VerifyArchiveAbsenceBatch(invalid,Owner); });
+                Assert(f.Commands.Count==1,"invalid archive batch reached worker");
+                var full=rules.Take(96).ToArray();
+                f.Results.Enqueue(Value("count=96")); f.Platform.VerifyArchiveAbsenceBatch(full,Owner);
+                Assert(f.Commands.Count==2,"archive split a bounded batch into per-entry commands");
+                foreach(var failure in new[]{Value("count=95"),Value(null),new DualCommandResult{ExitCode=1}})
+                {
+                    f.Results.Enqueue(failure);
+                    Throws(delegate { f.Platform.VerifyArchiveAbsenceBatch(full,Owner); });
+                    Assert(f.Results.Count==0,"reused old archive result");
+                }
+            });
+            Test("archive reads do not claim owners, authorize writes, or lose existing observations", delegate
+            {
+                Fake f=new Fake(); f.Capture();
+                var dns=BatchEntry(Nrpt(),true); var route=BatchEntry(Route("192.0.2.1","10.20.0.50/32"),false);
+                dns.Restored=true;
+                var entries=new[]{dns,route}; var serializer=new JavaScriptSerializer();
+                string before=serializer.Serialize(entries);
+                foreach(var entry in entries)
+                {
+                    f.Results.Enqueue(Value("count=1")); f.Platform.VerifyArchiveAbsenceBatch(new[]{entry},Owner);
+                    Throws(delegate { f.Platform.BuildResourceScript(entry.Resource,"write",entry.After); });
+                }
+                f.Capture(); Assert(!f.Commands.Last().Contains(Owner),"archive read claimed DNS owner");
+                foreach(var entry in entries)
+                {
+                    f.Results.Enqueue(Value(null)); f.Platform.Read(entry.Resource);
+                    string prior=f.Platform.BuildResourceScript(entry.Resource,"write",entry.After);
+                    f.Results.Enqueue(Value("count=1")); f.Platform.VerifyArchiveAbsenceBatch(new[]{entry},Owner);
+                    Assert(f.Platform.BuildResourceScript(entry.Resource,"write",entry.After)==prior,"archive changed observation");
+                }
+                f.Capture(); Assert(f.Commands.Last().Contains(Owner),"archive read lost prior DNS owner");
+                Assert(before==serializer.Serialize(entries),"archive changed caller entries");
             });
             Test("cleanup requires correct owner and read-only orphan detection never deletes", delegate
             {
@@ -332,6 +414,35 @@ namespace FastLinkDirectTool.Tests
                 }
             });
             Test("construction is inert and injected scope is stable", delegate { Fake f = new Fake(); Assert(f.Commands.Count == 0 && f.Platform.ScopeIdentity == "fake-machine-user", "construction performed IO"); });
+            Test("only exact unique active routes on the selected physical interface can renew evidence",delegate
+            {
+                var r = new DualResource { Kind=DualResourceKind.Route4, Destination="192.0.2.90/32", NextHop="192.0.2.1", InterfaceId=Corp };
+                var good = new { Destination=r.Destination, NextHop=r.NextHop, Index=10, Metric=1 };
+                for(int i=0;i<8;i++)
+                {
+                    var f=new Fake(); var raw=RawCapture();
+                    if(i==0) raw["Readback"]=new[]{good};
+                    if(i==1) raw["Readback"]=new[]{good,good};
+                    if(i==2) raw["Readback"]=new[]{new{Destination=r.Destination,NextHop=r.NextHop,Index=20,Metric=1}};
+                    if(i==3) raw["Readback"]=new[]{new{Destination=r.Destination,NextHop="192.0.2.2",Index=10,Metric=1}};
+                    if(i==4) raw["Readback"]=new[]{new{Destination=r.Destination,NextHop=r.NextHop,Index=10,Metric=2}};
+                    if(i==5) raw["Readback"]=new[]{new{Destination="192.0.2.91/32",NextHop=r.NextHop,Index=10,Metric=1}};
+                    if(i==6)
+                    {
+                        raw["Readback"]=new[]{good};
+                        ((Dictionary<string,object>)((object[])raw["Adapters"])[0])["IsPhysical"]=false;
+                    }
+                    f.Results.Enqueue(Json(raw)); bool[] matched;
+                    f.Platform.CaptureForAudit(new[]{r},out matched);
+                    Assert((matched!=null&&matched.Length==1&&matched[0])==(i==0),"unexpected route evidence "+i);
+                    string command=f.Commands.Single();
+                    Assert(command.Contains(r.Destination)&&command.Contains("Readback=$readback")&&command.Contains("PhysicalAdapter=True")&&
+                        command.Split(new[]{"Get-NetRoute -AddressFamily IPv4"},StringSplitOptions.None).Length==2,"extra route query or missing guard");
+                }
+                var invalid=new Fake(); r.Destination="bad-value";
+                Throws(delegate {bool[] unused;invalid.Platform.CaptureForAudit(new[]{r},out unused);});
+                Assert(invalid.Commands.Count==0,"untrusted prefix reached worker");
+            });
             Test("capture gates remain unconfirmed and IPv6 unverified", delegate
             { Fake f = new Fake(); f.Results.Enqueue(CaptureJson(10,"192.0.2.20",true,true)); NetworkSnapshot s=f.Platform.Capture(); Assert(!s.CorporateAdmissionVerified&&!s.DualConnectionAllowed&&!s.InternetReachabilityVerified&&!s.Ipv6SafetyVerified&&s.SystemProxyActive&&s.Adapters[0].HasIpv6Default,"invented confirmation"); });
             Test("stable signature starts at zero and reaches eight seconds", delegate
@@ -782,6 +893,65 @@ namespace FastLinkDirectTool.Tests
                 Test("journal construction and missing load do not create directory",delegate {DualFileJournal j=new DualFileJournal(path);Assert(j.Load()==null&&!Directory.Exists(directory),"missing journal was written");});
                 Test("journal refuses other filenames and relative paths",delegate{Throws(delegate{new DualFileJournal("dual-session.json");});Throws(delegate{new DualFileJournal(Path.Combine(directory,"config.json"));});});
                 Test("journal atomically saves prewrite and replacement states",delegate{DualFileJournal j=new DualFileJournal(path);DualJournalDocument d=Document();j.Save(d);Assert(!j.Load().Entries[0].Applied,"prewrite marker lost");d.Entries[0].Applied=true;d.Phase="Active";j.Save(d);Assert(j.Load().Phase=="Active"&&Directory.GetFiles(directory).Length==1,"replace or cleanup incomplete");});
+                Test("conditional writer and delete reject stale same-generation edits",delegate {
+                    var original=new DualFileJournal(path); var other=new DualFileJournal(path);
+                    DualJournalDocument d=original.Load(); string expected=DualJournalFingerprint.Compute(d);
+                    DualJournalDocument edit=other.Load(); edit.Phase="OtherWriter";
+                    other.SaveIfUnchanged(edit,expected);
+                    Throws(delegate{ original.SaveIfUnchanged(d,expected); });
+                    Throws(delegate{ original.DeleteIfUnchanged(expected); });
+                    Throws(delegate{ original.SaveIfUnchanged(d,null); });
+                    Assert(original.Load().Phase=="OtherWriter","changed record overwritten");
+                    original.SaveIfUnchanged(d,DualJournalFingerprint.Compute(edit));
+                    Assert(original.Load().Phase==d.Phase,"fresh state not accepted");
+                });
+                Test("conditional writer protects intervening bytes and avoids resurrecting removed files",delegate {
+                    var j=new DualFileJournal(path); DualJournalDocument d=j.Load();
+                    string fp=DualJournalFingerprint.Compute(d);
+                    j.SaveIfUnchanged(d,fp);
+                    File.AppendAllText(path," ");
+                    Throws(delegate { j.SaveIfUnchanged(d,fp); });
+                    Throws(delegate { j.DeleteIfUnchanged(fp); });
+                    Assert(File.ReadAllText(path).EndsWith(" "),"external bytes lost");
+                    var verified=new DualFileJournal(path);
+                    verified.DeleteIfUnchanged(fp);
+                    Throws(delegate { verified.SaveIfUnchanged(d,fp); });
+                    Assert(!File.Exists(path),"missing file resurrected");
+                    verified.SaveIfUnchanged(d,null);
+                });
+                Test("fresh recovery reader protects unmodelled fields added after the first load",delegate {
+                    var reader=new DualFileJournal(path);
+                    DualJournalDocument d=reader.Load(); string fp=DualJournalFingerprint.Compute(d);
+                    string original=File.ReadAllText(path);
+                    string changed=original.Insert(original.IndexOf('{')+1,"\"FutureField\":true,");
+                    File.WriteAllText(path,changed);
+                    Assert(DualJournalFingerprint.Compute(reader.Load())==fp,"fixture changed known fields");
+                    Throws(delegate {reader.SaveIfUnchanged(d,fp);});
+                    Throws(delegate {reader.DeleteIfUnchanged(fp);});
+                    Assert(File.ReadAllText(path)==changed,"external field lost");
+                    File.WriteAllText(path,original);
+                });
+                Test("locked journal delete leaves original intact and permits explicit retry",delegate {
+                    var j=new DualFileJournal(path); DualJournalDocument d=j.Load();
+                    string fp=DualJournalFingerprint.Compute(d);
+                    using(var held=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read))
+                        Throws(delegate {j.DeleteIfUnchanged(fp);});
+                    Assert(File.Exists(path),"file deleted without lock");
+                    j.DeleteIfUnchanged(fp);
+                    Assert(!File.Exists(path),"explicit retry did not remove verified journal");
+                    j.SaveIfUnchanged(d,null);
+                });
+                Test("concurrent journal writer cannot be bypassed and lock is not stolen",delegate {
+                    var j=new DualFileJournal(path); DualJournalDocument d=j.Load();
+                    string fp=DualJournalFingerprint.Compute(d), held=path+".write.lock";
+                    using(var guard=new FileStream(held,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,1,FileOptions.DeleteOnClose)){
+                        Throws(delegate{ j.DeleteIfUnchanged(fp); });
+                        Throws(delegate{ j.SaveIfUnchanged(d,fp); });
+                        Assert(File.Exists(held) && File.Exists(path),"foreign lock removed");
+                    }
+                    j.SaveIfUnchanged(d,fp);
+                    Assert(Directory.GetFiles(directory).Length==1,"leftover writer lock or temporary file");
+                });
                 Test("journal cannot overwrite foreign session or scope",delegate{DualFileJournal j=new DualFileJournal(path);DualJournalDocument d=Document();d.Scope="another-user";Throws(delegate{j.Save(d);});Assert(j.Load().Scope==Document().Scope,"foreign scope overwritten");});
                 Test("journal delete validates then removes only owned filename",delegate{DualFileJournal j=new DualFileJournal(path);j.Delete();Assert(j.Load()==null,"journal remains");});
                 Test("corrupt journal is retained and never silently defaults",delegate{File.WriteAllText(path,"{broken");DualFileJournal j=new DualFileJournal(path);Throws(delegate{j.Load();});Throws(delegate{j.Save(Document());});Throws(delegate{j.Delete();});Assert(File.ReadAllText(path)=="{broken","corrupt ownership destroyed");});
@@ -859,8 +1029,56 @@ function Remove-DnsClientNrptRule {[CmdletBinding()]param($Name,[switch]$Force)
 ";
         }
 
+        private static string MockArchiveEnvironment()
+        {
+            return MockBatchEnvironment()+@"
+$mockState.Routes=@($mockState.Routes | Where-Object DestinationPrefix -eq '0.0.0.0/0')
+$mockState.Persistent=@()
+$mockState.Effective=@()
+function Get-NetRoute {[CmdletBinding()]param($AddressFamily,$InterfaceIndex,$PolicyStore,$DestinationPrefix)
+ if($PolicyStore -eq 'ActiveStore'){$mockState.Routes}
+ elseif($PolicyStore -eq 'PersistentStore'){$mockState.Persistent}
+ else{throw 'mock_invalid_store'}
+}
+function Get-DnsClientNrptPolicy {[CmdletBinding()]param([switch]$Effective)
+ if(-not $Effective){throw 'mock_effective_required'}
+ $mockState.Effective
+}
+";
+        }
+
         private static void WorkerTests()
         {
+            Test("active DNS policy proof uses one snapshot and returns no domain list", delegate
+            {
+                string script = DualNetworkWindowsPlatform.BuildCaptureScript(new[]{Owner});
+                int first = script.IndexOf("$captureStage='dns_policy';",StringComparison.Ordinal);
+                int end = script.IndexOf("$captureStage='encode';",first,StringComparison.Ordinal);
+                string read = script.Substring(first,end-first);
+                Assert(!read.Contains("Get-Dns") && !read.Contains("Add-Dns") && !read.Contains("Remove-Dns") &&
+                    script.Contains("PolicyProof=$policyProof"), "extra policy read or write");
+                string fixture = "$ErrorActionPreference='Stop';Set-StrictMode -Version 2.0;$owned=@('"+Owner+"');"+
+                    "$nrpt=@(1..86|ForEach-Object {[pscustomobject]@{Namespace=@('item'+[string]$_+'.test');NameServers=@('127.0.0.1');Comment=$owned[0]}});"+
+                    "$effective=@($nrpt|ForEach-Object {[pscustomobject]@{Namespace=@(([string]$_.Namespace).ToUpperInvariant());NameServers='127.0.0.1';DirectAccessEnabled=$false}});";
+                var expected = DualNetworkRuntime.PolicyProof(Owner, Enumerable.Range(1,86).Select(i=>"item"+i+".test"));
+                string[] cases = { "", "$effective=$effective[85..0];", "$nrpt=@();$effective=@();",
+                    "$effective=$effective[1..85];", "$nrpt=$nrpt[1..85];$effective=$effective[1..85];",
+                    "$effective[0]=$effective[1];", "$nrpt[0]=$nrpt[1];", "$nrpt[0].Comment='other';",
+                    "$nrpt[0].NameServers=@('127.0.0.1','192.0.2.53');", "$effective[0].DirectAccessEnabled=$true;",
+                    "$effective[0].NameServers='192.0.2.53';", "$effective[0].Namespace=@('other.test');",
+                    "$nrpt[0].Namespace=@('other.test');$effective[0].Namespace=@('other.test');" };
+                using (var worker = new DualPowerShellWorker())
+                {
+                    for (int i=0; i<cases.Length; i++)
+                    {
+                        var result = worker.Execute(fixture+cases[i]+read+"Write-Output ('DUAL_JSON:'+(@{Value=('proof:'+$policyProof+';foreign='+[int]$foreign)}|ConvertTo-Json -Compress));",10000);
+                        Assert(result.ExitCode == 0 && !result.TimedOut && !result.Output.Contains(".test") &&
+                            result.Output.Contains("proof:") && result.Output.Contains(expected)==(i<2), "policy case "+i+" "+result.ErrorCode);
+                        Assert(result.Output.Contains("foreign=1")== (i>=6 && i<=11), "foreign guard changed "+i);
+                        if (i==2) Assert(result.Output.Contains("proof:empty;"), "empty result ambiguous");
+                    }
+                }
+            });
             Test("mocked batch borrows exact gateway creates on-link and rejects metric hop and competing path", delegate
             {
                 Fake f=new Fake();f.Capture();string script=f.Platform.DebugBuildRouteBatchScript(BatchRoutes());
@@ -874,6 +1092,111 @@ function Remove-DnsClientNrptRule {[CmdletBinding()]param($Name,[switch]$Force)
                         var conflict = worker.Execute(MockBatchEnvironment()+change+"function New-NetRoute {throw 'unexpected_write'};"+script,10000);
                         Assert(conflict.ExitCode==0 && conflict.Output.Contains("no_write:route_batch_conflict"),"batch conflict accepted");
                     }
+                }
+            });
+            Test("archive requires no route to the prefix in either store, including foreign and restored entries", delegate
+            {
+                Fake f=new Fake(); f.Capture();
+                var first=BatchEntry(Route("192.0.2.1","10.20.0.50/32"),true);
+                var second=BatchEntry(Route("192.0.2.1","10.20.0.51/32"),true); second.Restored=true;
+                f.Results.Enqueue(Value("count=2")); f.Platform.VerifyArchiveAbsenceBatch(new[]{first,second},Owner);
+                string script=f.Commands.Last();
+                Assert(script.Contains("ActiveStore") && script.Contains("PersistentStore") && script.Contains("Get-NetRoute")
+                    && !script.Contains("Remove-") && !script.Contains("New-Net") && !script.Contains("Set-Net"),"unsafe archive route script");
+                using(var worker=new DualPowerShellWorker())
+                {
+                    string mock=MockArchiveEnvironment();
+                    var absent=worker.Execute(mock+script,10000);
+                    Assert(absent.ExitCode==0 && absent.Output.Contains("count=2"),"absent route rejected: "+absent.ErrorCode);
+                    foreach(string change in new[]{
+                        "$mockState.Routes+=@([pscustomobject]@{InterfaceIndex=10;DestinationPrefix='10.20.0.50/32';NextHop='192.0.2.1';RouteMetric=1});",
+                        "$mockState.Routes+=@([pscustomobject]@{InterfaceIndex=30;DestinationPrefix='10.20.0.51/32';NextHop='198.51.100.1';RouteMetric=42});",
+                        "$mockState.Persistent=@([pscustomobject]@{InterfaceIndex=10;DestinationPrefix='10.20.0.51/32';NextHop='192.0.2.1';RouteMetric=1});",
+                        "function Get-NetRoute {[CmdletBinding()]param($AddressFamily,$PolicyStore) if($PolicyStore -eq 'PersistentStore'){throw 'mock_failed_read'}};"})
+                        Assert(worker.Execute(mock+change+script,10000).ExitCode!=0,"present or unreadable route treated as absent");
+                }
+            });
+            Test("DNS release checks both complete stores without removing or adopting a dependency", delegate
+            {
+                Fake f = new Fake();
+                f.Results.Enqueue(Value("dns_release_clear"));
+                f.Platform.VerifyDnsRelease(Owner);
+                string script = f.Commands.Single();
+                Assert(script.Contains("Get-DnsClientNrptRule -ErrorAction Stop") &&
+                    script.Contains("Get-DnsClientNrptPolicy -Effective -ErrorAction Stop"), "missing release store");
+                foreach (string bad in new[] { "Remove-", "Add-Dns", "Set-Dns", "Set-Net", "New-Net", "Clear-", "Get-Net" })
+                    Assert(script.IndexOf(bad, StringComparison.OrdinalIgnoreCase) < 0, "release has side effects or unrelated reads");
+                using (var worker = new DualPowerShellWorker())
+                {
+                    string mock = MockArchiveEnvironment();
+                    string foreign = "$mockState.Rules=@([pscustomobject]@{Comment='foreign';NameServers=@('192.0.2.53','::1')});" +
+                        "$mockState.Effective=@([pscustomobject]@{NameServers='203.0.113.1; 127.0.0.10,::1 2001:db8::53'});";
+                    foreach (string change in new[] { "", foreign, foreign.Replace("foreign", Owner + "-different"),
+                        "$mockState.Effective=@([pscustomobject]@{NameServers=$null});" })
+                    {
+                        var result = worker.Execute(mock + change + script, 10000);
+                        Assert(!result.TimedOut && result.ExitCode == 0 && result.Output.Contains("dns_release_clear"),
+                            "unrelated policy blocked release: " + result.ErrorCode);
+                    }
+                    foreach (string change in new[] {
+                        "$mockState.Rules=@([pscustomobject]@{Namespace='renamed.test';Comment='" + Owner.ToLowerInvariant() + "';NameServers='192.0.2.53'});",
+                        "$mockState.Rules=@([pscustomobject]@{Comment='edited';DisplayName='" + Owner + "';NameServers='192.0.2.53'});",
+                        "$mockState.Rules=@([pscustomobject]@{Comment='foreign';NameServers='127.0.0.1'});",
+                        foreign + "$mockState.Rules+=@([pscustomobject]@{Comment=$null;NameServers=@('192.0.2.53','127.0.0.1')});",
+                        foreign + "$mockState.Effective+=@([pscustomobject]@{NameServers='127.0.0.1'});",
+                        "$mockState.Effective=@([pscustomobject]@{NameServers=@('::1','203.0.113.53;127.0.0.1, 192.0.2.53')});",
+                        "$mockState.Effective=@([pscustomobject]@{NameServers='::ffff:127.0.0.1'});",
+                        "$mockState.Effective=@([pscustomobject]@{NameServers='unknown'});",
+                        "$mockState.Rules=@([pscustomobject]@{Comment='foreign'});",
+                        "$mockState.Effective=@([pscustomobject]@{Namespace='missing.test'});",
+                        "function Get-DnsClientNrptRule {[CmdletBinding()]param($Name) throw 'mock_local_error'};",
+                        "function Get-DnsClientNrptPolicy {[CmdletBinding()]param([switch]$Effective) throw 'mock_effective_error'};" })
+                    {
+                        var blocked = worker.Execute(mock + change + script, 10000);
+                        Assert(!blocked.TimedOut && blocked.ExitCode != 0 && !(blocked.Output ?? "").Contains("dns_release_clear"),
+                            "dependency or partial read accepted as clear");
+                    }
+                    Assert(worker.Execute(mock + foreign + script, 10000).ExitCode == 0, "failure poisoned subsequent read");
+                }
+            });
+            Test("archive checks untracked same-owner DNS even with no journaled names", delegate
+            {
+                Fake f=new Fake(); f.Capture();
+                Throws(delegate { f.Platform.VerifyArchiveOwnerAbsent("foreign"); });
+                Assert(f.Commands.Count==1, "invalid owner reached worker");
+                f.Results.Enqueue(Value("count=0")); f.Platform.VerifyArchiveOwnerAbsent(Owner);
+                string script=f.Commands.Last();
+                Assert(!script.Contains("Remove-") && !script.Contains("Add-Dns") && !script.Contains("Set-Dns"), "unexpected mutation");
+                using(var worker=new DualPowerShellWorker())
+                {
+                    string mock=MockArchiveEnvironment();
+                    string extra="$mockState.Rules=@([pscustomobject]@{Namespace=@('untracked.example.test');Comment='"+Owner+"'});";
+                    Assert(worker.Execute(mock+script,10000).ExitCode==0, "empty local store rejected");
+                    Assert(worker.Execute(mock+extra+script,10000).ExitCode!=0, "untracked owner ignored");
+                    Assert(worker.Execute(mock+extra.Replace(Owner,Owner+"-other")+script,10000).ExitCode==0, "foreign owner confused with this owner");
+                }
+            });
+            Test("archive requires both local and effective NRPT absence regardless of owner or restored flag", delegate
+            {
+                Fake f=new Fake(); f.Capture();
+                var local=BatchEntry(Nrpt(),true);
+                var other=BatchEntry(Nrpt(),true); other.Resource.Namespace="second.example.test"; other.Restored=true;
+                f.Results.Enqueue(Value("count=2")); f.Platform.VerifyArchiveAbsenceBatch(new[]{local,other},Owner);
+                string script=f.Commands.Last();
+                Assert(script.Contains("Get-DnsClientNrptRule") && script.Contains("Get-DnsClientNrptPolicy") && script.Contains("-Effective")
+                    && !script.Contains("Remove-") && !script.Contains("Add-Dns") && !script.Contains("Set-Dns"),"unsafe archive DNS script");
+                using(var worker=new DualPowerShellWorker())
+                {
+                    string mock=MockArchiveEnvironment();
+                    var absent=worker.Execute(mock+script,10000);
+                    Assert(absent.ExitCode==0 && absent.Output.Contains("count=2"),"absent DNS rejected: "+absent.ErrorCode);
+                    foreach(string change in new[]{
+                        "$mockState.Rules=@([pscustomobject]@{Namespace=@('.corp.example.test');Comment='"+Owner+"';NameServers=@('127.0.0.1')});",
+                        "$mockState.Rules=@([pscustomobject]@{Namespace=@('untracked.example.test');Comment='"+Owner+"';NameServers=@('127.0.0.1')});",
+                        "$mockState.Rules=@([pscustomobject]@{Namespace=@('other.test','SECOND.EXAMPLE.TEST');Comment='foreign';NameServers=@('192.0.2.53')});",
+                        "$mockState.Effective=@([pscustomobject]@{Namespace=@('other.test','SECOND.EXAMPLE.TEST');NameServers=@('192.0.2.53')});",
+                        "function Get-DnsClientNrptPolicy {[CmdletBinding()]param([switch]$Effective) throw 'mock_failed_read'};"})
+                        Assert(worker.Execute(mock+change+script,10000).ExitCode!=0,"uncertain NRPT treated as absent");
                 }
             });
             Test("mocked recovery preflight rejects competing changed or reappearing dependencies and performs no write", delegate

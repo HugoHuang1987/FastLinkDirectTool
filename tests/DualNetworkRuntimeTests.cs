@@ -17,7 +17,7 @@ namespace FastLinkDirectTool.Tests
         private static void Assert(bool condition, string reason) { if (!condition) throw new Exception(reason); }
         private static string Key(DualResource r) { return r.Kind + "|" + r.InterfaceId + "|" + r.Destination + "|" + r.NextHop + "|" + r.Namespace; }
 
-        private sealed class FakeJournal : IDualJournal, IDualJournalArchive
+        private sealed class FakeJournal : IDualJournal, IDualJournalArchive, IDualConditionalJournal
         {
             internal DualJournalDocument Stored;
             internal int Saves, Loads, Deletes, FailSaveAt;
@@ -31,10 +31,27 @@ namespace FastLinkDirectTool.Tests
             private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
             private DualJournalDocument Clone(DualJournalDocument value)
             { return value == null ? null : serializer.Deserialize<DualJournalDocument>(serializer.Serialize(value)); }
-            public DualJournalDocument Load() { Loads++; if (FailLoad) throw new Exception("fixture load"); return Clone(Stored); }
-            public void Save(DualJournalDocument value)
+            public DualJournalDocument Load()
             {
-                Saves++; if (BeforeSave != null) BeforeSave(value); if (Saves == FailSaveAt) throw new Exception("fixture save");
+                Loads++;
+                if (FailLoad) throw new Exception("fixture load");
+                var copy = Clone(Stored);
+                // File observation metadata is intentionally outside the JSON document.
+                if (copy != null) copy.LoadedBytesSha256 = Stored.LoadedBytesSha256;
+                return copy;
+            }
+            public void Save(DualJournalDocument value) { SaveCore(value, false, null); }
+            public void SaveIfUnchanged(DualJournalDocument value, string expectedFingerprint)
+            { SaveCore(value, true, expectedFingerprint); }
+            private void SaveCore(DualJournalDocument value, bool conditional, string expectedFingerprint)
+            {
+                Saves++;
+                if (BeforeSave != null) BeforeSave(value);
+                // Model a concurrent writer after the runtime's last read, before committing.
+                // A null expectation permits creation only when there is no prior journal.
+                if (conditional && (Stored == null ? null : DualJournalFingerprint.Compute(Stored)) != expectedFingerprint)
+                    throw new InvalidDataException("fixture journal changed before commit");
+                if (Saves == FailSaveAt) throw new Exception("fixture save");
                 if (Stored != null && (Stored.Scope != value.Scope || Stored.Owner != value.Owner || Stored.Generation > value.Generation))
                     throw new InvalidDataException("fixture rejects replacement of another journal owner or newer generation");
                 Stored = Clone(value);
@@ -59,8 +76,13 @@ namespace FastLinkDirectTool.Tests
             public void Delete() { file.Delete(); mirror.Delete(); }
         }
 
-        private class FakePlatform : IDualNetworkPlatform, IDualCleanupReadPlatform
+        private class FakePlatform : IDualNetworkPlatform, IDualCleanupReadPlatform, IDualDnsReleaseInspectionPlatform
         {
+            internal Action<string> ReleaseCheck;
+            public void VerifyDnsRelease(string owner)
+            {
+                if (ReleaseCheck != null) ReleaseCheck(owner);
+            }
             internal readonly Dictionary<string, string> Values = new Dictionary<string, string>();
             internal readonly List<string> Calls = new List<string>();
             internal FakeJournal Journal;
@@ -135,7 +157,7 @@ namespace FastLinkDirectTool.Tests
         private sealed class BatchPlatform : FakePlatform, IDualBatchRoutePlatform, IDualBatchNrptPlatform,
             IDualBatchCleanupPlatform, IDualOrphanInspectionPlatform
         {
-            internal bool PartialRoute, PartialNrpt, Reappear, RejectRoutes, RejectNrpt, ChangeJournal;
+            internal bool PartialRoute, PartialNrpt, Reappear, RejectRoutes, RejectNrpt, ChangeJournal, EditReceipt;
             internal string ForeignKey;
             internal int RouteBatches, RouteVerifications, Orphans;
             internal readonly List<DualRouteSpec> Specs = new List<DualRouteSpec>();
@@ -162,6 +184,7 @@ namespace FastLinkDirectTool.Tests
                     result[spec.Destination] = !Values.ContainsKey(key);
                     Values[key] = e.After;
                 }
+                if (EditReceipt) Journal.Stored.Phase = "ForeignWriter";
                 if (PartialRoute) result.Remove(routes[0].Destination);
                 return result;
             }
@@ -402,6 +425,463 @@ namespace FastLinkDirectTool.Tests
             Assert(actual.SequenceEqual(fields.Split(' ').OrderBy(x => x, StringComparer.Ordinal)), "Fingerprint schema changed: " + type.Name);
         }
 
+        // Fake read-only batch adapter. In particular, an omitted Restored row
+        // must be detectable even if its absence happens to be true.
+        private sealed class ArchiveInspectionPlatform : FakePlatform, IDualArchiveInspectionPlatform
+        {
+            internal readonly List<int> Sizes = new List<int>();
+            internal readonly List<string> Seen = new List<string>();
+            internal int FailBatchAt, OwnerChecks;
+            internal bool UntrackedOwner;
+            public void VerifyArchiveOwnerAbsent(string owner)
+            {
+                Assert(owner == Journal.Stored.Owner, "Checked different owner.");
+                OwnerChecks++;
+                if (UntrackedOwner) throw new IOException("untracked dependency");
+            }
+            public void VerifyArchiveAbsenceBatch(IList<DualJournalEntry> entries, string owner)
+            {
+                Assert(entries.Count > 0 && entries.Count <= 96 && owner == Journal.Stored.Owner, "Invalid archive batch scope.");
+                DualResourceKind kind = entries[0].Resource.Kind;
+                Assert(kind == DualResourceKind.Route4 || kind == DualResourceKind.Nrpt, "Batched a metric.");
+                Sizes.Add(entries.Count);
+                if (Sizes.Count == FailBatchAt) throw new IOException("fixture incomplete absence read");
+                foreach (DualJournalEntry item in entries)
+                {
+                    Assert(item.Resource.Owner == owner && item.Resource.Kind == kind, "Mixed archive group.");
+                    string key = Key(item.Resource);
+                    Seen.Add(key);
+                    if (Values.ContainsKey(key)) throw new InvalidOperationException("fixture still present");
+                }
+            }
+        }
+
+        private static Fixture ArchiveInspectionFixture(int routes, int policies, out ArchiveInspectionPlatform platform)
+        {
+            Fixture f = StaleFixture(true);
+            platform = new ArchiveInspectionPlatform { Journal = f.Journal, Snapshot = f.Platform.Snapshot };
+            foreach (var pair in f.Platform.Values) platform.Values.Add(pair.Key, pair.Value);
+            f.Platform = platform;
+            f.Dns.Calls = platform.Calls;
+            f.Runtime = new DualNetworkRuntime(platform, f.Journal, f.Dns, delegate { return f.Now; });
+            DualJournalDocument doc = f.Journal.Stored;
+            doc.Entries.RemoveAll(e => e.Resource.Kind != DualResourceKind.Metric4);
+            // Interleave kinds so the ordered evidence cannot simply echo the batches.
+            for (int i = 0; i < Math.Max(routes, policies); i++)
+            {
+                if (i < policies) doc.Entries.Add(new DualJournalEntry {
+                    Resource = new DualResource { Kind = DualResourceKind.Nrpt, Namespace = "host" + i + ".example.test", Owner = doc.Owner },
+                    After = "server=127.0.0.1;owner=" + doc.Owner, Applied = true, Restored = i == 0 });
+                if (i < routes) doc.Entries.Add(new DualJournalEntry {
+                    Resource = new DualResource { Kind = DualResourceKind.Route4, InterfaceId = Corp, Owner = doc.Owner,
+                        Destination = "203.0.113." + (i + 101) + "/32", NextHop = "0.0.0.0" },
+                    After = "metric=1", Applied = true, Restored = i == 0 });
+            }
+            doc.LoadedBytesSha256 = new string('A', 64);
+            return f;
+        }
+
+        private static void ArchiveInspectionTests()
+        {
+            Test("no journaled DNS entries still requires owner inspection before every archive read", delegate
+            {
+                ArchiveInspectionPlatform p;
+                Fixture f = ArchiveInspectionFixture(1, 0, out p);
+                var preview = f.Runtime.ReviewStaleSession();
+                Assert(preview.CanArchive && p.OwnerChecks == 1, "Owner not verified.");
+                p.UntrackedOwner = true;
+                Assert(!f.Runtime.ArchiveReviewedSession(true, preview).Success && p.OwnerChecks == 2 && f.Journal.Archives == 0, "Untracked DNS overlooked.");
+                AssertNoReconciliationEffects(f);
+            });
+            Test("139-entry preview reads two batches and two metrics; approval repeats both reviews", delegate
+            {
+                ArchiveInspectionPlatform p;
+                Fixture f = ArchiveInspectionFixture(53, 84, out p);
+                var doc = f.Journal.Stored;
+                Assert(f.Runtime.HasPending && f.Runtime.NeedsJournalReview, "Startup journal not detected.");
+                var before = DualJournalFingerprint.Compute(doc);
+                var preview = f.Runtime.ReviewStaleSession();
+                Assert(preview.CanArchive && preview.Entries.Count == 139 && p.Captures == 1 && p.Reads == 2 &&
+                    p.Sizes.SequenceEqual(new[] { 53, 84 }), preview.Message);
+                Assert(preview.Entries.Select(e => Key(e.Resource)).SequenceEqual(doc.Entries.Select(e => Key(e.Resource))) &&
+                    preview.Entries.Count(e => e.Disposition == "Absent" && e.ObservedValue == null) == 137 &&
+                    preview.Entries.Count(e => e.Disposition == "AlreadyAtOriginalPolicy" && e.ObservedValue != null) == 2,
+                    "Original order or observed policies lost.");
+                Assert(!f.Runtime.ArchiveReviewedSession(false, preview).Success &&
+                    !f.Runtime.ArchiveReviewedSession(true, null).Success && p.Captures == 1 &&
+                    f.Journal.Archives == 0 && DualJournalFingerprint.Compute(f.Journal.Stored) == before,
+                    "Preview or missing approval changed the journal.");
+                AssertNoReconciliationEffects(f);
+                f.Now = f.Now.AddMinutes(1);
+                var result = f.Runtime.ArchiveReviewedSession(true, preview);
+                Assert(result.Success && f.Journal.Archives == 1 && f.Journal.Stored == null && p.Captures == 3 &&
+                    !f.Runtime.NeedsJournalReview && p.Reads == 6 && p.Sizes.SequenceEqual(new[] { 53, 84, 53, 84, 53, 84 }) &&
+                    f.Journal.Evidence.ReviewedUtc == f.Now && DualJournalFingerprint.Compute(f.Journal.Archived) == before,
+                    "Archive did not obtain two fresh reviews: " + result.Message);
+                AssertNoReconciliationEffects(f);
+            });
+            Test("stale inspection chunks both kinds at 96 and includes restored rows exactly once", delegate
+            {
+                ArchiveInspectionPlatform p;
+                Fixture f = ArchiveInspectionFixture(97, 193, out p);
+                var report = f.Runtime.ReviewStaleSession();
+                var expected = f.Journal.Stored.Entries.Where(e => e.Resource.Kind != DualResourceKind.Metric4)
+                    .Select(e => Key(e.Resource)).OrderBy(k => k, StringComparer.Ordinal);
+                Assert(report.CanArchive && p.Sizes.SequenceEqual(new[] { 96, 1, 96, 96, 1 }) && p.Reads == 2 &&
+                    p.Seen.OrderBy(k => k, StringComparer.Ordinal).SequenceEqual(expected) && f.Journal.Archives == 0,
+                    "Missing, duplicated or incorrectly split absence check: " + report.Message);
+                AssertNoReconciliationEffects(f);
+            });
+            Test("partial archive inspection or reappeared restored resource blocks retirement without fallback", delegate
+            {
+                foreach (string variant in new[] { "preview", "final", "route", "policy", "metric" })
+                {
+                    ArchiveInspectionPlatform p;
+                    Fixture f = ArchiveInspectionFixture(53, 84, out p);
+                    var before = DualJournalFingerprint.Compute(f.Journal.Stored);
+                    if (variant == "preview") p.FailBatchAt = 2;
+                    var preview = f.Runtime.ReviewStaleSession();
+                    if (variant == "preview")
+                        Assert(!preview.CanArchive && !f.Runtime.ArchiveReviewedSession(true, preview).Success &&
+                            p.Sizes.Count == 2 && p.Reads == 0, "Failed batch fell back or accepted partial evidence.");
+                    else
+                    {
+                        Assert(preview.CanArchive, preview.Message);
+                        if (variant == "final") p.FailBatchAt = 6;
+                        else
+                        {
+                            var kind = variant == "route" ? DualResourceKind.Route4 :
+                                variant == "policy" ? DualResourceKind.Nrpt : DualResourceKind.Metric4;
+                            var row = f.Journal.Stored.Entries.First(e => e.Resource.Kind == kind &&
+                                (kind == DualResourceKind.Metric4 || e.Restored));
+                            p.Values[Key(row.Resource)] = row.After;
+                        }
+                        Assert(!f.Runtime.ArchiveReviewedSession(true, preview).Success, "Unsafe retirement: " + variant);
+                        if (variant == "final") Assert(p.Sizes.Count == 6 && p.Reads == 4, "Incomplete final review ignored.");
+                    }
+                    Assert(f.Journal.Archives == 0 && DualJournalFingerprint.Compute(f.Journal.Stored) == before,
+                        "Incomplete inspection retired or modified the journal.");
+                    AssertNoReconciliationEffects(f);
+                }
+            });
+            Test("approval never transfers to another journal, changed raw bytes or different eligible metric", delegate
+            {
+                foreach (string variant in new[] { "replacement", "bytes", "external metric" })
+                {
+                    ArchiveInspectionPlatform p;
+                    Fixture f = ArchiveInspectionFixture(2, 3, out p);
+                    var preview = f.Runtime.ReviewStaleSession();
+                    Assert(preview.CanArchive && preview.JournalBytesSha256 == new string('A', 64), "Invalid preview fixture.");
+                    if (variant == "replacement")
+                    {
+                        ArchiveInspectionPlatform other;
+                        f.Journal.Stored = ArchiveInspectionFixture(2, 3, out other).Journal.Stored;
+                        Assert(DualJournalFingerprint.Compute(f.Journal.Stored) != preview.JournalFingerprint, "Replacement not distinct.");
+                    }
+                    else if (variant == "bytes")
+                    {
+                        f.Journal.Stored.LoadedBytesSha256 = new string('B', 64);
+                        Assert(DualJournalFingerprint.Compute(f.Journal.Stored) == preview.JournalFingerprint, "Semantic change in bytes-only fixture.");
+                    }
+                    else p.Values[Key(f.Journal.Stored.Entries[0].Resource)] = "automatic=0;metric=19";
+                    var current = f.Journal.Stored;
+                    var fingerprint = DualJournalFingerprint.Compute(current);
+                    Assert(!f.Runtime.ArchiveReviewedSession(true, preview).Success && f.Journal.Archives == 0 &&
+                        f.Journal.Stored == current && DualJournalFingerprint.Compute(current) == fingerprint, "Stale approval accepted: " + variant);
+                    Assert(f.Runtime.ReviewStaleSession().CanArchive, "Fixture should be independently eligible for new approval.");
+                    AssertNoReconciliationEffects(f);
+                }
+            });
+            Test("journal first seen after startup still offers review on every activation path", delegate
+            {
+                foreach (string action in new[] { "prepare", "arm", "start", "unreadable" })
+                {
+                    Fixture f = new Fixture();
+                    Assert(!f.Runtime.HasPending && !f.Runtime.NeedsJournalReview, "Fresh instance marked stale.");
+                    f.Journal.Stored = StaleFixture(true).Journal.Stored;
+                    f.Journal.FailLoad = action == "unreadable";
+                    var result = action == "prepare" ? f.Runtime.Prepare(f.Request) :
+                        action == "arm" ? f.Runtime.Arm(f.Request, true) : f.Runtime.Start(f.Request, true);
+                    Assert(!result.Success && f.Runtime.HasPending && f.Runtime.NeedsJournalReview &&
+                        f.Platform.Captures == 0 && f.Platform.Writes == 0 && f.Journal.Saves == 0 && f.Journal.Archives == 0,
+                        "Late journal missed by " + action);
+                }
+            });
+            Test("startup separates old or unreadable journals from protected resume without network reads", delegate
+            {
+                foreach (string variant in new[] { "Running", "RecoveryRequired", "unreadable", "InternetProtected" })
+                {
+                    Fixture f = StaleFixture(true);
+                    if (variant == "unreadable") f.Journal.FailLoad = true;
+                    else if (variant == "InternetProtected") f.Journal.Stored = ProtectedModeThree().Journal.Stored;
+                    else f.Journal.Stored.Phase = variant;
+                    int captures = f.Platform.Captures;
+                    Assert(f.Runtime.HasPending && f.Runtime.NeedsJournalReview == (variant != "InternetProtected"),
+                        "Wrong startup review hint: " + variant);
+                    Assert(f.Platform.Captures == captures && f.Platform.Reads == 0 && f.Journal.Archives == 0,
+                        "Startup hint performed a live review.");
+                    AssertNoReconciliationEffects(f);
+                }
+            });
+        }
+
+        private sealed class AuditPlatform : FakePlatform, IDualRouteAuditCapture
+        {
+            internal int Audits;
+            internal Func<DualResource[], bool[]> Report;
+            internal Action AfterSample;
+
+            public NetworkSnapshot CaptureForAudit(DualResource[] known, out bool[] matched)
+            {
+                ++Audits;
+                NetworkSnapshot snapshot = Capture();
+                matched = Report != null ? Report(known) : known.Select(r =>
+                    r.Kind == DualResourceKind.Route4 && r.Destination != ConflictingDestination &&
+                    Values.ContainsKey(Key(r)) && Values[Key(r)] == "metric=1").ToArray();
+                if (AfterSample != null) AfterSample();
+                return snapshot;
+            }
+        }
+
+        private static Fixture AuditFixture(out AuditPlatform platform, bool modeThree = true)
+        {
+            Fixture f = new Fixture();
+            platform = new AuditPlatform { Snapshot = f.Platform.Snapshot, Journal = f.Journal };
+            foreach (var pair in f.Platform.Values) platform.Values.Add(pair.Key, pair.Value);
+            f.Platform = platform; f.Dns.Calls = platform.Calls;
+            f.Runtime = new DualNetworkRuntime(platform, f.Journal, f.Dns, delegate { return f.Now; });
+            if (modeThree)
+            {
+                f.Request.Mode = WorkMode.WifiCorporateWiredInternet;
+                platform.Snapshot.DefaultExitVerified = true; platform.Snapshot.ExternalDefaultPreferred = false;
+                platform.Snapshot.Adapters[0].Kind = LinkKind.Wifi;
+                platform.Snapshot.Adapters[1].Kind = LinkKind.Ethernet;
+            }
+            return f;
+        }
+
+        private static void RouteAuditTests()
+        {
+            Test("policy loss is visible without stopping DNS or rewriting any resource", delegate
+            {
+                AuditPlatform p; Fixture f = AuditFixture(out p); f.Start();
+                var owner = f.Journal.Stored.Owner;
+                var names = f.Journal.Stored.Entries.Where(e => e.Resource.Kind == DualResourceKind.Nrpt)
+                    .Select(e => e.Resource.Namespace).ToArray();
+                Assert(names.Length >= 2, "no active policy fixture");
+                int saves = f.Journal.Saves, writes = p.Writes, removes = p.Removes, captures = p.Captures;
+                var generation = f.Runtime.Generation;
+                string[] wrong = { "", "empty", DualNetworkRuntime.PolicyProof(owner, names.Skip(1)),
+                    DualNetworkRuntime.PolicyProof("another-owner", names),
+                    DualNetworkRuntime.PolicyProof(owner, names.Skip(1).Concat(new[] { "other.test" })),
+                    DualNetworkRuntime.PolicyProof(owner, names.Skip(1).Concat(new[] { names[1] })) };
+                foreach (string proof in wrong)
+                {
+                    p.Snapshot.OwnedPolicyProof = proof;
+                    var result = f.Runtime.ValidateCurrent();
+                    Assert(!result.Success && !result.Pending && result.State == "PolicyUnverified" &&
+                        !result.Message.Contains("example.test") && !result.Message.Contains(owner), "false positive or raw evidence");
+                    Assert(f.Runtime.IsActive && f.Dns.Running && f.Runtime.Generation == generation &&
+                        !f.Runtime.HasPending && f.Journal.Saves == saves && p.Writes == writes &&
+                        p.Removes == removes && f.Dns.Pauses == 0 && p.Captures == ++captures, "policy review mutated state");
+                }
+                p.Snapshot.OwnedPolicyProof = DualNetworkRuntime.PolicyProof(owner, names.Reverse().Select(n => n.ToUpperInvariant()));
+                Assert(f.Runtime.ValidateCurrent().Success && f.Dns.Resumes == 1, "exact return did not clear warning");
+                Assert(f.Runtime.Stop(true).Success, "normal explicit stop failed");
+                f.AssertClean();
+            });
+            Test("incomplete final policy receipt cannot open DNS admission", delegate
+            {
+                AuditPlatform p; Fixture f = AuditFixture(out p);
+                f.Dns.AfterStartPaused = delegate { p.Snapshot.OwnedPolicyProof = "empty"; };
+                var result = f.Runtime.Start(f.Request,true);
+                Assert(!result.Success && !f.Runtime.IsActive && f.Dns.Resumes == 0 &&
+                    !f.Dns.ResolveRoute("192.0.2.70"), "incomplete effective policies admitted DNS");
+            });
+            Test("a late missing policy result cannot affect a new generation", delegate
+            {
+                AuditPlatform p; Fixture f = AuditFixture(out p); f.Start();
+                long original = f.Runtime.Generation;
+                p.AfterSample = delegate {
+                    p.AfterSample = null;
+                    Assert(f.Runtime.Stop(true).Success, "stop during audit");
+                    f.Start();
+                    p.Snapshot.OwnedPolicyProof = "empty";
+                };
+                var result = f.Runtime.ValidateCurrent();
+                Assert(result.Success && f.Runtime.Generation > original && f.Runtime.IsActive, "old warning crossed generation");
+                Assert(f.Runtime.ValidateCurrent().State == "PolicyUnverified", "new evidence ignored");
+            });
+            Test("mode two keeps its existing policy verification", delegate
+            {
+                AuditPlatform p; Fixture f = AuditFixture(out p, false); p.Snapshot.OwnedPolicyProof = ""; f.Start();
+                Assert(f.Runtime.ValidateCurrent().Success, "mode two received mode three guard");
+            });
+            Test("first journal save failure leaves no changes and permits explicit Start on the same runtime", delegate
+            {
+                AuditPlatform p; Fixture f = AuditFixture(out p);
+                f.Journal.FailSaveAt = 1;
+                Assert(!f.Runtime.Start(f.Request, true).Success && f.Journal.Saves == 1 && p.Writes == 0 &&
+                    p.Removes == 0 && f.Dns.Starts == 0 && f.Journal.Deletes == 0, "failed creation changed resources");
+                f.AssertClean();
+                f.Journal.FailSaveAt = 0;
+                f.Start();
+                Assert(f.Runtime.IsActive && f.Dns.Running && f.Journal.Stored.Phase == "Running", "explicit retry did not start");
+                Assert(f.Runtime.Stop(true).Success, "retry cleanup failed"); f.AssertClean();
+            });
+            Test("mode three snapshot renews exact and covered addresses for 60 seconds from capture start", delegate
+            {
+                AuditPlatform p; Fixture f = AuditFixture(out p);
+                f.Request.CorporateCidrs.Add("10.0.0.0/8"); f.Start();
+                string[] known = { "192.0.2.90", "10.66.16.104" };
+                Assert(f.Dns.Callback(f.Dns.Generation, RuleTarget.Corporate, known), "initial DNS routes");
+                int reads = p.Reads, writes = p.Writes, captures = p.Captures, saves = f.Journal.Saves;
+                f.Now = f.Now.AddSeconds(50);
+                p.AfterSample = delegate { f.Now = f.Now.AddSeconds(19); };
+                Assert(f.Runtime.ValidateCurrent().Success && p.Audits == 1, "snapshot audit not used");
+                f.Now = f.Now.AddSeconds(40); // 59 seconds after the capture began.
+                Assert(f.Dns.Callback(f.Dns.Generation, RuleTarget.Corporate, known) && f.Dns.ResolveRoute("10.66.16.105"),
+                    "existing or newly covered address rejected");
+                Assert(p.Captures == captures + 1 && p.Reads == reads && p.Writes == writes && f.Journal.Saves == saves,
+                    "matched snapshot did not eliminate redundant route reads");
+                f.Now = f.Now.AddSeconds(1);
+                Assert(f.Dns.Callback(f.Dns.Generation, RuleTarget.Corporate, known) && p.Reads == reads + 2,
+                    "receipt time extended the lifetime beyond the 60-second boundary");
+            });
+            Test("snapshot only renews individually matched routes and preserves the opposite target guard", delegate
+            {
+                AuditPlatform p; Fixture f = AuditFixture(out p); f.Start();
+                Assert(f.Dns.ResolveRoute("192.0.2.90") && f.Dns.ResolveRoute("192.0.2.91"), "initial DNS routes");
+                p.Report = known => known.Select(r => r.Destination != "192.0.2.91/32").ToArray();
+                f.Now = f.Now.AddSeconds(55);
+                Assert(f.Runtime.ValidateCurrent().Success, "missing evidence paused the session");
+                int reads = p.Reads, writes = p.Writes;
+                f.Now = f.Now.AddSeconds(6);
+                Assert(f.Dns.ResolveRoute("192.0.2.90") && p.Reads == reads, "valid match lost");
+                Assert(f.Dns.ResolveRoute("192.0.2.91") && p.Reads == reads + 1, "false match renewed");
+                Assert(!f.Dns.Callback(f.Dns.Generation, RuleTarget.Internet, new[] { "192.0.2.90" }) &&
+                    p.Writes == writes, "snapshot changed target ownership");
+            });
+            Test("null short and long audit results cannot renew even a matching prefix", delegate
+            {
+                foreach (int delta in new[] { -1, 0, 1 })
+                {
+                    AuditPlatform p; Fixture f = AuditFixture(out p); f.Start();
+                    Assert(f.Dns.ResolveRoute("192.0.2.90") && f.Dns.ResolveRoute("192.0.2.91"), "initial DNS routes");
+                    p.Report = known => delta == 0 ? null : Enumerable.Repeat(true, known.Length + delta).ToArray();
+                    f.Now = f.Now.AddSeconds(55);
+                    Assert(f.Runtime.ValidateCurrent().Success && p.Audits == 1, "malformed audit affected topology validation");
+                    int reads = p.Reads;
+                    f.Now = f.Now.AddSeconds(6);
+                    Assert(f.Dns.ResolveRoute("192.0.2.90") && p.Reads == reads + 1, "malformed audit renewed route");
+                }
+            });
+            Test("missing live route remains subject to normal failure and is never recreated", delegate
+            {
+                AuditPlatform p; Fixture f = AuditFixture(out p); f.Start();
+                Assert(f.Dns.ResolveRoute("192.0.2.90"), "initial DNS route");
+                var route = f.Journal.Stored.Entries.Single(e => e.Resource.Destination == "192.0.2.90/32").Resource;
+                Assert(p.Values.Remove(Key(route)), "fixture route not installed");
+                int writes = p.Writes;
+                f.Now = f.Now.AddSeconds(55);
+                Assert(f.Runtime.ValidateCurrent().Success, "audit replaced normal route read");
+                f.Now = f.Now.AddSeconds(6);
+                Assert(!f.Dns.ResolveRoute("192.0.2.90") && !f.Runtime.IsActive && p.Writes == writes &&
+                    !p.Values.ContainsKey(Key(route)), "missing route renewed or recreated");
+            });
+            Test("mode two and captures lasting at least 20 seconds keep the original expiry", delegate
+            {
+                foreach (int delay in new[] { 0, 20, 21 })
+                {
+                    AuditPlatform p; Fixture f = AuditFixture(out p, delay != 0); f.Start();
+                    Assert(f.Dns.ResolveRoute("192.0.2.90"), "initial DNS route");
+                    f.Now = f.Now.AddSeconds(50);
+                    p.AfterSample = delegate { f.Now = f.Now.AddSeconds(delay); };
+                    Assert(f.Runtime.ValidateCurrent().Success && p.Audits == (delay == 0 ? 0 : 1), "audit scope or delay");
+                    if (delay == 0) f.Now = f.Now.AddSeconds(11);
+                    int reads = p.Reads;
+                    Assert(f.Dns.ResolveRoute("192.0.2.90") && p.Reads == reads + 1, "unexpected cache renewal");
+                }
+            });
+            Test("mode three matched snapshots retain independent every-sixth route verification", delegate
+            {
+                AuditPlatform p; Fixture f = AuditFixture(out p); f.Start();
+                var audited = new List<string>();
+                p.BeforeResourceRead = delegate(DualResource r) { if (r.Kind == DualResourceKind.Route4) audited.Add(Key(r)); };
+                for (int i = 1; i <= 12; ++i)
+                {
+                    f.Now = f.Now.AddSeconds(10);
+                    Assert(f.Runtime.ValidateCurrent().Success && audited.Count == i / 6, "independent audit cadence changed");
+                }
+                Assert(audited.Distinct().Count() == 2, "independent audit did not rotate");
+            });
+            Test("mode three audit does not run during preparation or override a topology change", delegate
+            {
+                AuditPlatform p; Fixture f = AuditFixture(out p);
+                Assert(f.Runtime.Arm(f.Request, true).Success && f.Runtime.ValidateCurrent().Success && p.Audits == 0,
+                    "prepared session used live route evidence");
+                f.Start();
+                Assert(f.Dns.ResolveRoute("192.0.2.90"), "initial DNS route");
+                p.Snapshot.Adapters[0].Address = "192.0.2.11";
+                Assert(!f.Runtime.ValidateCurrent().Success && p.Audits == 1 && !f.Runtime.IsActive &&
+                    !f.Dns.ResolveRoute("192.0.2.90"), "matching routes masked topology drift");
+            });
+            Test("DNS write between capture and validation invalidates that snapshot", delegate
+            {
+                AuditPlatform p; Fixture f = AuditFixture(out p); f.Start();
+                Assert(f.Dns.ResolveRoute("192.0.2.90"), "initial DNS route");
+                f.Now = f.Now.AddSeconds(55);
+                bool wrote = false;
+                p.AfterSample = delegate { wrote = f.Dns.ResolveRoute("192.0.2.91"); };
+                Assert(f.Runtime.ValidateCurrent().Success && wrote, "interleaved DNS write failed");
+                int reads = p.Reads;
+                f.Now = f.Now.AddSeconds(6);
+                Assert(f.Dns.ResolveRoute("192.0.2.91") && p.Reads == reads, "newly written route expired");
+                Assert(f.Dns.ResolveRoute("192.0.2.90") && p.Reads == reads + 1, "pre-write snapshot renewed old route");
+            });
+            Test("old audit cannot validate or advance the new generation's six-check rotation", delegate
+            {
+                AuditPlatform p; Fixture f = AuditFixture(out p); f.Start();
+                long original = f.Runtime.Generation;
+                p.AfterSample = delegate
+                {
+                    p.AfterSample = null;
+                    Assert(f.Runtime.Stop(true).Success, "stop during audit");
+                    f.Start();
+                };
+                Assert(f.Runtime.ValidateCurrent().Success && f.Runtime.Generation > original && f.Runtime.IsActive,
+                    "stale capture affected new generation");
+                int reads = p.Reads;
+                for (int i = 0; i < 5; ++i)
+                    Assert(f.Runtime.ValidateCurrent().Success && p.Reads == reads, "old generation advanced the audit");
+                Assert(f.Runtime.ValidateCurrent().Success && p.Reads == reads + 1, "new generation missed its own audit");
+            });
+            Test("route read timeout during audit preserves cooldown and requires a targeted recheck", delegate
+            {
+                AuditPlatform p; Fixture f = AuditFixture(out p); f.Start();
+                Assert(f.Dns.ResolveRoute("192.0.2.90") && f.Dns.ResolveRoute("192.0.2.91"), "initial DNS routes");
+                f.Now = f.Now.AddSeconds(61);
+                p.AfterSample = delegate
+                {
+                    p.AfterSample = null;
+                    p.BeforeRead = delegate { p.BeforeRead = null; throw new DualReadUnavailableException("worker_timeout:response"); };
+                    Assert(!f.Dns.ResolveRoute("192.0.2.90"), "unverified DNS answer accepted");
+                };
+                Assert(f.Runtime.ValidateCurrent().State == "ReadDeferred" && f.Runtime.LastFailure != null &&
+                    f.Runtime.LastFailure.Deferred, "in-flight snapshot cleared a deferred read");
+                int reads = p.Reads, captures = p.Captures;
+                f.Now = f.Now.AddSeconds(4);
+                Assert(f.Runtime.ValidateCurrent().State == "ReadDeferred" && !f.Dns.ResolveRoute("192.0.2.90") &&
+                    p.Captures == captures && p.Reads == reads, "cooldown was bypassed");
+                f.Now = f.Now.AddSeconds(1);
+                var checkedRoutes = new List<string>();
+                p.BeforeResourceRead = delegate(DualResource r) { checkedRoutes.Add(r.Destination); };
+                Assert(f.Runtime.ValidateCurrent().Success && f.Runtime.LastFailure == null &&
+                    checkedRoutes.SequenceEqual(new[] { "192.0.2.90/32" }), "deferred route was not actually read");
+                Assert(f.Dns.ResolveRoute("192.0.2.91") && checkedRoutes.SequenceEqual(new[] { "192.0.2.90/32", "192.0.2.91/32" }),
+                    "snapshot with a pending timeout renewed another route");
+            });
+        }
         private static void FingerprintTests()
         {
             Test("journal fingerprint is independent of property cache order and GC", delegate
@@ -455,6 +935,8 @@ namespace FastLinkDirectTool.Tests
             try
             {
                 FingerprintTests();
+                RouteAuditTests();
+                ArchiveInspectionTests();
                 Test("paused runtime persists RecoveryRequired instead of Running", delegate
                 {
                     Fixture f = PausedRecoveryFixture(true);
@@ -549,6 +1031,62 @@ namespace FastLinkDirectTool.Tests
                     int removes = f.Platform.Removes, stops = f.Dns.Stops;
                     Assert(!f.Runtime.ResumeAfterChange(f.Request, true).Success && f.Platform.Removes == removes && f.Dns.Stops == stops &&
                         f.Dns.Running && f.Runtime.HasPending && f.Journal.Stored.Phase == "RecoveryRequired", "drain failure lost dependencies");
+                });
+                Test("final listener inspection protects dependencies on manual stop, automatic rollback and explicit recovery", delegate
+                {
+                    foreach (string action in new[] { "stop", "rollback", "resume", "journal-race" })
+                    {
+                        Fixture f;
+                        if (action == "resume") f = PausedRecoveryFixture(true);
+                        else { f = new Fixture(); f.Start(); }
+                        var oldOwner = f.Journal.Stored.Owner;
+                        var progress = new List<string>();
+                        f.Runtime.CleanupObserver = delegate(string stage, long attempt) { progress.Add(stage); };
+                        int checkedCount = 0, stops = f.Dns.Stops;
+                        var routes = f.Platform.Values.Where(x => x.Key.StartsWith("Route4|")).ToList();
+                        bool verifiedBeforeCheck = false;
+                        f.Platform.ReleaseCheck = delegate(string owner) {
+                            checkedCount++;
+                            verifiedBeforeCheck = owner == oldOwner && f.Dns.Running &&
+                                f.Journal.Stored.Entries.Where(e=>e.Resource.Kind==DualResourceKind.Nrpt).All(e=>e.Restored);
+                            if (action == "journal-race") { f.Journal.Stored.Generation += 100; return; }
+                            throw new InvalidOperationException("untracked_local_dependency");
+                        };
+                        DualOperationResult result;
+                        if (action=="resume") result=f.Runtime.ResumeAfterChange(f.Request, true);
+                        else if (action=="rollback")
+                        {
+                            f.Platform.Snapshot.Adapters[0].Address="192.0.2.110";
+                            result=f.Runtime.ValidateCurrent();
+                        }
+                        else result=f.Runtime.Stop(true);
+                        Assert(verifiedBeforeCheck && checkedCount==1 && !result.Success && f.Runtime.HasPending &&
+                            f.Dns.Running && f.Dns.Stops==stops && f.Journal.Stored!=null && f.Journal.Deletes==0 &&
+                            routes.All(x=>f.Platform.Values.ContainsKey(x.Key) && f.Platform.Values[x.Key]==x.Value),
+                            "Listener/route loss or check skipped: "+action);
+                        Assert(progress.Contains("nrpt_verified") && !progress.Contains("listener_stopped") &&
+                            progress.Last()=="interrupted", "Unverified cleanup recorded as complete: "+action);
+                        if (action == "stop")
+                        {
+                            f.Platform.ReleaseCheck = null;
+                            Assert(f.Runtime.Stop(true).Success && f.Dns.Stops==stops+1, "Explicit repeat could not release cleanly");
+                            f.AssertClean();
+                        }
+                    }
+                });
+                Test("cleanup stages follow successful reads and observer failures cannot prevent release", delegate
+                {
+                    Fixture f=new Fixture(); f.Start();
+                    var stages=new List<string>();
+                    var generations=new List<long>();
+                    f.Runtime.CleanupObserver=delegate(string stage,long attempt){
+                        stages.Add(stage); generations.Add(attempt); throw new IOException("offline sink failure");
+                    };
+                    Assert(f.Runtime.Stop(true).Success,"Observer changed stop result.");
+                    f.AssertClean();
+                    Assert(generations.Distinct().Count()==1 && stages.SequenceEqual(new[]{
+                        "begin","journal","nrpt_removed","nrpt_verified","listener_checked","listener_stopped",
+                        "routes_removed","metrics_restored","finished"}), "Incorrect release order.");
                 });
                 Test("NRPT reappearing during explicit cleanup keeps listener paused", delegate
                 {
@@ -1278,6 +1816,170 @@ namespace FastLinkDirectTool.Tests
                     Assert(f.Runtime.Stop(true).Success, "Stop failed."); f.Start(); int writes = f.Platform.Writes, captures = f.Platform.Captures;
                     Assert(!callback(old, RuleTarget.Corporate, new[] { "192.0.2.90" }) && f.Platform.Writes == writes && f.Platform.Captures == captures, "Late callback escaped generation gate.");
                 });
+                Test("DNS multi-address response uses one checked write and one expiry read", delegate
+                {
+                    BatchPlatform p; Fixture f = BatchFixture(out p); f.Start();
+                    int before = p.RouteBatches, captures = p.Captures, reads = p.Reads, saves = f.Journal.Saves;
+                    string[] ips = { "192.0.2.90", "192.0.2.91", "192.0.2.90" };
+                    Assert(f.Dns.Callback(f.Dns.Generation, RuleTarget.Corporate, ips), "first callback failed");
+                    Assert(p.RouteBatches == before + 1 && p.Captures == captures + 1 && p.Reads == reads
+                        && f.Journal.Saves == saves + 2, "per-address calls or wrong journal count");
+                    Assert(f.Journal.Stored.Entries.Count(e => (e.Resource.Destination == "192.0.2.90/32" ||
+                        e.Resource.Destination == "192.0.2.91/32") && e.Applied && e.Resource.NextHop == "0.0.0.0") == 2,
+                        "batch missed ownership or local subnet");
+                    f.Now = f.Now.AddSeconds(59);
+                    Assert(f.Dns.Callback(f.Dns.Generation, RuleTarget.Corporate, ips) && p.Reads == reads, "cache missed");
+                    f.Now = f.Now.AddSeconds(1);
+                    Assert(f.Dns.Callback(f.Dns.Generation, RuleTarget.Corporate, ips) && p.RouteVerifications == 1 &&
+                        p.Reads == reads + 2 && p.RouteBatches == before + 1, "incomplete expiry verification");
+                    Assert(!f.Dns.Callback(f.Dns.Generation, RuleTarget.Internet, ips) && p.RouteBatches == before + 1, "changed target");
+                    Assert(f.Runtime.Stop(true).Success, "cleanup failed"); f.AssertClean();
+                });
+                Test("DNS write receipt separates owned and borrowed destinations", delegate
+                {
+                    BatchPlatform p; Fixture f = BatchFixture(out p); f.Start();
+                    string borrowed = Key(new DualResource {Kind=DualResourceKind.Route4, InterfaceId=Corp,
+                        Destination="192.0.2.90/32",NextHop="0.0.0.0"});
+                    p.Values[borrowed] = "metric=1";
+                    Assert(f.Dns.Callback(f.Dns.Generation, RuleTarget.Corporate, new[]{"192.0.2.90","192.0.2.91"}), "mixed batch");
+                    Assert(!f.Journal.Stored.Entries.Any(e => Key(e.Resource) == borrowed), "borrowed route claimed");
+                    Assert(f.Runtime.Stop(true).Success && p.Values[borrowed]=="metric=1", "borrowed route removed");
+                    p.Values.Remove(borrowed); f.AssertClean();
+                });
+                Test("DNS batch receipt loss cannot trigger a second attempt or an ownership claim", delegate
+                {
+                    BatchPlatform p; Fixture f = BatchFixture(out p); f.Start();
+                    int before = p.RouteBatches; p.PartialRoute = true;
+                    Assert(!f.Dns.Callback(f.Dns.Generation, RuleTarget.Corporate, new[]{"192.0.2.90","192.0.2.91"}),
+                        "partial route receipt accepted");
+                    Assert(!f.Runtime.IsActive && p.RouteBatches == before+1 &&
+                        f.Journal.Stored.Entries.Count(e => !e.Applied && (e.Resource.Destination=="192.0.2.90/32" ||
+                        e.Resource.Destination=="192.0.2.91/32")) == 2, "provisional routes claimed or replayed");
+                });
+                Test("DNS rejected route batch leaves a foreign destination untouched", delegate
+                {
+                    BatchPlatform p; Fixture f = BatchFixture(out p); f.Start();
+                    int before = p.RouteBatches; p.RejectRoutes = true;
+                    Assert(!f.Dns.Callback(f.Dns.Generation, RuleTarget.Corporate, new[]{"192.0.2.90","192.0.2.91"}), "conflict accepted");
+                    Assert(!f.Runtime.IsActive && p.RouteBatches == before+1 && p.Values[p.ForeignKey]=="metric=37" &&
+                        !f.Journal.Stored.Entries.Any(e => Key(e.Resource)==p.ForeignKey), "foreign route claimed or replayed");
+                });
+                Test("DNS single new address keeps its deferrable initial read", delegate
+                {
+                    BatchPlatform p; Fixture f = BatchFixture(out p); f.Start();
+                    int before=p.RouteBatches;
+                    p.BeforeResourceRead = delegate(DualResource r) {
+                        if (r.Destination=="192.0.2.90/32") throw new DualReadUnavailableException("worker_timeout:response");
+                    };
+                    Assert(!f.Dns.Callback(f.Dns.Generation,RuleTarget.Corporate,new[]{"192.0.2.90"}) &&
+                        f.Runtime.IsActive && f.Runtime.LastFailure.Deferred && p.RouteBatches==before, "lost read deferral");
+                    p.BeforeResourceRead=null;
+                    f.Now=f.Now.AddSeconds(5);
+                    Assert(f.Dns.Callback(f.Dns.Generation,RuleTarget.Corporate,new[]{"192.0.2.90"}) &&
+                        f.Runtime.LastFailure==null,"single read not recovered");
+                    Assert(f.Runtime.Stop(true).Success,"stop failed"); f.AssertClean();
+                });
+                Test("single and batch DNS additions refuse an existing same-generation journal edit before writing", delegate
+                {
+                    foreach (var ips in new[] { new[] { "192.0.2.90" }, new[] { "192.0.2.90", "192.0.2.91" } })
+                    {
+                        BatchPlatform p; Fixture f = BatchFixture(out p); f.Start();
+                        int writes = p.Writes, batches = p.RouteBatches, removes = p.Removes;
+                        f.Journal.Stored.Phase = "ForeignWriter";
+                        string edited = DualJournalFingerprint.Compute(f.Journal.Stored);
+                        Assert(!f.Dns.Callback(f.Dns.Generation, RuleTarget.Corporate, ips) &&
+                            !f.Runtime.IsActive && f.Runtime.HasPending, "DNS accepted an edited journal");
+                        Assert(p.Writes == writes && p.RouteBatches == batches && p.Removes == removes &&
+                            f.Journal.Stored != null && DualJournalFingerprint.Compute(f.Journal.Stored) == edited,
+                            "Pre-existing journal edit was replaced or network resources changed");
+                    }
+                });
+                Test("DNS save rejects same-generation edits at both write-ahead and receipt commit", delegate
+                {
+                    foreach (var ips in new[] { new[] { "192.0.2.90" }, new[] { "192.0.2.90", "192.0.2.91" } })
+                    foreach (int conflictAt in new[] { 1, 2 })
+                    {
+                        BatchPlatform p; Fixture f = BatchFixture(out p); f.Start();
+                        int calls = 0, writes = p.Writes, batches = p.RouteBatches, removes = p.Removes;
+                        string edited = null;
+                        f.Journal.BeforeSave = delegate
+                        {
+                            if (++calls != conflictAt) return;
+                            f.Journal.Stored.Phase = "ForeignWriter";
+                            edited = DualJournalFingerprint.Compute(f.Journal.Stored);
+                        };
+                        bool accepted = f.Dns.Callback(f.Dns.Generation, RuleTarget.Corporate, ips);
+                        Assert(edited != null && !accepted && !f.Runtime.IsActive && f.Runtime.HasPending &&
+                            f.Journal.Stored != null && DualJournalFingerprint.Compute(f.Journal.Stored) == edited,
+                            "Commit failed to preserve the concurrent edit");
+                        Assert(p.Writes == writes + (conflictAt == 2 && ips.Length == 1 ? 1 : 0) &&
+                            p.RouteBatches == batches + (conflictAt == 2 && ips.Length > 1 ? 1 : 0) &&
+                            p.Removes == removes, "Unsafe write, replay or cleanup after journal conflict");
+                        var entries = f.Journal.Stored.Entries.Where(e => ips.Any(ip => e.Resource.Destination == ip + "/32")).ToList();
+                        Assert(entries.Count == (conflictAt == 1 ? 0 : ips.Length) && entries.All(e => !e.Applied && !e.Restored),
+                            "Missing or incorrectly claimed provisional routes");
+                    }
+                });
+                Test("DNS batch receipt cannot replace a same-generation external journal edit", delegate
+                {
+                    BatchPlatform p; Fixture f = BatchFixture(out p); f.Start();
+                    p.EditReceipt=true;
+                    Assert(!f.Dns.Callback(f.Dns.Generation,RuleTarget.Corporate,new[]{"192.0.2.90","192.0.2.91"}) &&
+                        !f.Runtime.IsActive && f.Runtime.HasPending && f.Journal.Stored.Phase=="ForeignWriter" &&
+                        p.Removes==0, "concurrent journal clobbered");
+                });
+                Test("DNS late successful batch read cannot clear the read deadline", delegate
+                {
+                    BatchPlatform p; Fixture f = BatchFixture(out p); f.Start();
+                    string[] ips={"192.0.2.90","192.0.2.91"};
+                    Assert(f.Dns.Callback(f.Dns.Generation,RuleTarget.Corporate,ips),"first answer");
+                    f.Now=f.Now.AddSeconds(60);
+                    p.BeforeResourceRead = delegate(DualResource r) { throw new DualReadUnavailableException("worker_timeout:response"); };
+                    Assert(!f.Dns.Callback(f.Dns.Generation,RuleTarget.Corporate,ips) && f.Runtime.IsActive,"timeout not deferred");
+                    f.Now=f.Now.AddSeconds(29);
+                    p.BeforeResourceRead = delegate(DualResource r) { f.Now=f.Now.AddSeconds(1); };
+                    Assert(!f.Dns.Callback(f.Dns.Generation,RuleTarget.Corporate,ips) && !f.Runtime.IsActive,
+                        "expired callback authorized a response");
+                    f.AssertProtected();
+                });
+                Test("DNS deferred batch verifies all stale destinations before clearing the failure", delegate
+                {
+                    BatchPlatform p; Fixture f = BatchFixture(out p); f.Start();
+                    string[] ips = {"192.0.2.90","192.0.2.91"};
+                    Assert(f.Dns.Callback(f.Dns.Generation, RuleTarget.Corporate, ips), "first response");
+                    f.Now=f.Now.AddSeconds(60); int before=p.RouteBatches;
+                    p.BeforeResourceRead = delegate(DualResource route) {
+                        if(route.Destination=="192.0.2.91/32") throw new DualReadUnavailableException("worker_timeout:response");
+                    };
+                    Assert(!f.Dns.Callback(f.Dns.Generation, RuleTarget.Corporate, ips) && f.Runtime.LastFailure!=null,
+                        "timeout accepted");
+                    f.Now=f.Now.AddSeconds(5);
+                    var touched=new HashSet<string>();
+                    p.BeforeResourceRead = delegate(DualResource route) {touched.Add(route.Destination);};
+                    Assert(f.Runtime.ValidateCurrent().Success && f.Runtime.LastFailure==null &&
+                        touched.Contains("192.0.2.90/32") && touched.Contains("192.0.2.91/32") &&
+                        p.RouteBatches==before && p.RouteVerifications==2, "partial recovery or rewrite");
+                    p.BeforeResourceRead = null;
+                    Assert(f.Runtime.Stop(true).Success, "stop failed"); f.AssertClean();
+                });
+                Test("DNS timing isolates lock acquisition, new routes, expiry read and failure without additional calls", delegate
+                {
+                    Fixture f = new Fixture(); f.Start();
+                    long wait = DualDnsCounters.RouteWait.Calls, capture = DualDnsCounters.RouteCapture.Calls,
+                        apply = DualDnsCounters.RouteApply.Calls, renew = DualDnsCounters.RouteRecheck.Calls;
+                    var target = new[] { "192.0.2.90" };
+                    Assert(f.Dns.Callback(f.Dns.Generation, RuleTarget.Corporate, target), "First route rejected.");
+                    Assert(f.Dns.Callback(f.Dns.Generation, RuleTarget.Corporate, target), "Fresh route rejected.");
+                    Assert(DualDnsCounters.RouteWait.Calls == wait + 2 && DualDnsCounters.RouteRecheck.Calls == renew &&
+                        DualDnsCounters.RouteCapture.Calls == capture + 1 && DualDnsCounters.RouteApply.Calls == apply + 1, "Cache counted as route creation.");
+                    f.Now = f.Now.AddSeconds(61);
+                    Assert(f.Dns.Callback(f.Dns.Generation, RuleTarget.Corporate, target), "Expired route rejected.");
+                    f.Now = f.Now.AddSeconds(61);
+                    f.Platform.BeforeRead = delegate { f.Platform.BeforeRead = null; throw new DualReadUnavailableException("worker_timeout:response"); };
+                    Assert(!f.Dns.Callback(f.Dns.Generation, RuleTarget.Corporate, target) && f.Runtime.IsActive, "Lost transient read failure.");
+                    Assert(DualDnsCounters.RouteWait.Calls == wait + 4 && DualDnsCounters.RouteRecheck.Calls == renew + 2 &&
+                        DualDnsCounters.RouteCapture.Calls == capture + 1 && DualDnsCounters.RouteApply.Calls == apply + 1, "Lost recheck or counted extra work.");
+                });
                 Test("cached DNS address hot path performs zero Windows calls", delegate
                 {
                     Fixture f = new Fixture(); f.Start(); int captures = f.Platform.Captures;
@@ -1574,6 +2276,42 @@ namespace FastLinkDirectTool.Tests
                     f.Platform.BeforeRead=delegate{f.Platform.BeforeRead=null;throw new DualReadUnavailableException("worker_timeout:response");};
                     Assert(f.Runtime.ValidateCurrent().State=="ReadDeferred","Audit timeout was not deferred.");int reads=f.Platform.Reads;
                     f.Now=f.Now.AddSeconds(5);Assert(f.Runtime.ValidateCurrent().Success&&f.Platform.Reads==reads+1&&f.Runtime.LastFailure==null,"Retry skipped the still-unverified route audit.");
+                });
+                Test("periodic route retry must return before the original 30-second deadline", delegate
+                {
+                    foreach (int readMillis in new[] { 999, 1000, 1001 })
+                    {
+                        Fixture f = new Fixture(); f.Start();
+                        for (int i = 0; i < 5; i++) Assert(f.Runtime.ValidateCurrent().Success, "Initial validation failed.");
+                        f.Platform.BeforeRead = delegate
+                        {
+                            f.Platform.BeforeRead = null;
+                            throw new DualReadUnavailableException("worker_timeout:response");
+                        };
+                        Assert(f.Runtime.ValidateCurrent().State == "ReadDeferred", "Audit timeout was not deferred.");
+                        f.Now = f.Now.AddSeconds(29);
+                        bool retried = false;
+                        f.Platform.BeforeRead = delegate
+                        {
+                            f.Platform.BeforeRead = null;
+                            retried = true;
+                            f.Now = f.Now.AddMilliseconds(readMillis);
+                        };
+                        var result = f.Runtime.ValidateCurrent();
+                        Assert(retried, "Deferred audit did not retry the route read.");
+                        if (readMillis < 1000)
+                        {
+                            Assert(result.Success && f.Runtime.IsActive && f.Runtime.LastFailure == null,
+                                "Audit completed before the deadline but failed to clear the warning.");
+                            Assert(f.Runtime.Stop(true).Success, "Stop failed."); f.AssertClean();
+                        }
+                        else
+                        {
+                            Assert(!result.Success && f.Runtime.LastFailure != null && !f.Runtime.LastFailure.Deferred &&
+                                f.Runtime.LastFailure.Code == "read_verification_deadline", "Late audit cleared its own deadline.");
+                            f.AssertProtected();
+                        }
+                    }
                 });
                 Test("read timeout after new write-ahead entry is not treated as harmless read-only failure", delegate
                 {

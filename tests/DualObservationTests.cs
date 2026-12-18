@@ -7,6 +7,7 @@ using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 using FastLinkDirectTool.Modes;
+using Microsoft.Win32;
 
 namespace FastLinkDirectTool.Tests
 {
@@ -84,6 +85,135 @@ namespace FastLinkDirectTool.Tests
             Assert(rows.Count == count && (string)rows.Last()["event"] == "closed", "emission after close");
             Assert(!new JavaScriptSerializer().Serialize(rows).Contains("SECRET"), "unexpected raw metadata");
             Assert(rows.Select(r => r["session_id"]).Distinct().Count() == 1, "identity drift");
+        }
+
+        private static void ShutdownHistory()
+        {
+            var rows = new List<Dictionary<string, object>>();
+            var view = new DualObservation.View { Mode = 3, State = "Running", Generation = 41, Running = true };
+            var now = new DateTime(2026, 12, 17, 2, 0, 0, DateTimeKind.Utc);
+            int samples = 0;
+            var monitor = new DualObservation(v => { samples++; return new DualObservation.Sample(); }, rows.Add, () => now, Inline);
+            monitor.Record(view, "opened", "runtime");
+            monitor.Record(view, "action", "ui", "exit");
+            // Exercise the actual callbacks with fake arguments, no SystemEvents subscriptions.
+            var logoff = new SessionEndingEventArgs(SessionEndReasons.Logoff) { Cancel = true };
+            var shutdown = new SessionEndingEventArgs(SessionEndReasons.SystemShutdown);
+            monitor.OnSessionEnding(null, logoff);
+            monitor.OnSessionEnded(null, new SessionEndedEventArgs(SessionEndReasons.Logoff));
+            monitor.OnSessionEnding(null, shutdown);
+            monitor.Signal("windows_close_requested");
+            monitor.OnSessionEnded(null, new SessionEndedEventArgs(SessionEndReasons.SystemShutdown));
+            Assert(logoff.Cancel && !shutdown.Cancel, "observer changed Windows cancellation");
+            var events = new[] { "session_ending_logoff", "session_ended_logoff", "session_ending_shutdown",
+                "windows_close_requested", "session_ended_shutdown" };
+            Assert(rows.Count == 2 + events.Length, "missing Windows notifications");
+            for (int i = 0; i < events.Length; i++)
+            {
+                var row = rows[i + 2];
+                Assert((string)row["event"] == events[i] && (string)row["source"] == "system" &&
+                    (string)row["last_system_event"] == events[i] && (string)row["last_system_utc"] == now.ToString("o"),
+                    "wrong Windows event or attribution");
+            }
+            var stages = new[] { "begin", "journal", "nrpt_removed", "nrpt_verified", "listener_checked",
+                "listener_stopped", "routes_removed", "routes_verified", "metrics_restored", "priority_kept", "finished", "interrupted" };
+            foreach (string stage in stages)
+            {
+                now = now.AddSeconds(1);
+                monitor.CleanupProgress(stage, 42);
+                var row = rows.Last();
+                Assert((string)row["event"] == "cleanup_progress" && (string)row["source"] == "runtime" &&
+                    (string)row["cleanup_stage"] == stage && (string)row["cleanup_utc"] == now.ToString("o") &&
+                    (long)row["cleanup_generation"] == 42 && (long)row["generation"] == 41 &&
+                    (string)row["state"] == "Running" && (string)row["last_action"] == "exit" &&
+                    (string)row["last_system_event"] == "session_ended_shutdown", "cleanup improperly changed the UI snapshot");
+            }
+            int count = rows.Count;
+            foreach (string invalid in new[] { null, "", "unknown", "SECRET", "begin journal", "session_ending_shutdown SECRET",
+                "cleanup_progress", "action", "begin\nSECRET", "SECRET" + new string('x', 1024) })
+            {
+                monitor.CleanupProgress(invalid, 99);
+                monitor.Signal(invalid);
+            }
+            Assert(rows.Count == count && samples == 1, "invalid signal or extra sample");
+            monitor.Signal("lock");
+            now = now.AddMinutes(1);
+            monitor.Tick(view);
+            var heartbeat = rows.Last();
+            Assert(samples == 2 && (string)heartbeat["event"] == "heartbeat" &&
+                (string)heartbeat["cleanup_stage"] == "interrupted" && (long)heartbeat["cleanup_generation"] == 42 &&
+                (string)heartbeat["last_system_event"] == "session_ended_shutdown" &&
+                !(bool)heartbeat["watching_session_ending"] && !(bool)heartbeat["watching_session_ended"],
+                "stale or false shutdown evidence");
+            Assert(!new JavaScriptSerializer().Serialize(rows).Contains("SECRET"), "unsafe shutdown metadata");
+            monitor.Dispose();
+            count = rows.Count;
+            monitor.OnSessionEnding(null, shutdown);
+            monitor.OnSessionEnded(null, new SessionEndedEventArgs(SessionEndReasons.SystemShutdown));
+            monitor.Signal("windows_close_requested");
+            monitor.CleanupProgress("finished", 42);
+            Assert(rows.Count == count, "post-disposal callback");
+        }
+
+        private static void DeferredShutdownEvidence()
+        {
+            var rows = new List<Dictionary<string, object>>();
+            var view = new DualObservation.View { Mode = 3, State = "Running", Generation = 7 };
+            var now = new DateTime(2026, 12, 17, 3, 0, 0, DateTimeKind.Utc);
+            int queued = 0, samples = 0;
+            WaitCallback held = null;
+            using (var monitor = new DualObservation(v => { samples++; return new DualObservation.Sample(); },
+                rows.Add, () => now, cb => { queued++; held = cb; return true; }))
+            {
+                monitor.Record(view, "opened", "runtime");
+                held(null);
+                monitor.CleanupProgress("begin", 8);
+                var first = now;
+                now = now.AddSeconds(1);
+                monitor.Signal("session_ending_shutdown");
+                now = now.AddSeconds(1);
+                monitor.Signal("windows_close_requested");
+                var systemUtc = now;
+                now = now.AddSeconds(1);
+                monitor.CleanupProgress("journal", 8);
+                now = now.AddSeconds(1);
+                monitor.CleanupProgress("nrpt_verified", 9);
+                var progressUtc = now;
+                Assert(queued == 2 && rows.Count == 1 && samples == 1, "shutdown queued a backlog");
+                held(null);
+                Assert((string)rows.Last()["cleanup_stage"] == "begin" && (long)rows.Last()["cleanup_generation"] == 8 &&
+                    (string)rows.Last()["cleanup_utc"] == first.ToString("o") && !rows.Last().ContainsKey("last_system_event"),
+                    "late callback mixed evidence from different events");
+                now = now.AddMinutes(1);
+                monitor.Tick(view);
+                held(null);
+                var row = rows.Last();
+                Assert((long)row["dropped_total"] == 4 && (string)row["event"] == "heartbeat" &&
+                    (string)row["last_system_event"] == "windows_close_requested" && (string)row["last_system_utc"] == systemUtc.ToString("o") &&
+                    (string)row["cleanup_stage"] == "nrpt_verified" && (string)row["cleanup_utc"] == progressUtc.ToString("o") &&
+                    (long)row["cleanup_generation"] == 9 && (long)row["generation"] == 7 && samples == 2,
+                    "lost, mixed or retimed shutdown evidence after blocked writer");
+            }
+        }
+
+        private static void SupersededCleanup()
+        {
+            // Simulate a callback overtaken during clock capture, deterministically.
+            var rows = new List<Dictionary<string, object>>();
+            var view = new DualObservation.View { State = "Running", Generation = 4 };
+            var now = new DateTime(2026, 12, 17, 4, 0, 0, DateTimeKind.Utc);
+            Action overtake = null;
+            using (var monitor = new DualObservation(v => new DualObservation.Sample(), rows.Add,
+                () => { var next = overtake; overtake = null; if (next != null) next(); return now; }, Inline))
+            {
+                monitor.Record(view, "opened", "runtime");
+                overtake = () => monitor.CleanupProgress("finished", 6);
+                monitor.CleanupProgress("begin", 5);
+                monitor.Record(view, "result", "runtime", "cleanup", "ok");
+                Assert(rows.Count == 3 && (long)rows.Last()["dropped_total"] == 1 &&
+                    (long)rows.Last()["cleanup_generation"] == 6 && (string)rows.Last()["cleanup_stage"] == "finished",
+                    "a delayed callback overwrote newer progress");
+            }
         }
 
         private static void Bounded()
@@ -232,13 +362,13 @@ namespace FastLinkDirectTool.Tests
 
         public static int Main()
         {
-            try { Lifecycle(); Bounded(); Files(); Flows(); }
+            try { Lifecycle(); ShutdownHistory(); DeferredShutdownEvidence(); SupersededCleanup(); Bounded(); Files(); Flows(); }
             catch (Exception error)
             {
                 Console.Error.WriteLine("DualObservation FAILED " + error.GetType().Name + " " + error.Message);
                 return 1;
             }
-            Console.WriteLine("DualObservation PASS lifecycle, attribution, pause/minimize, bounded writes, drops, drift, rotation, passive TCP");
+            Console.WriteLine("DualObservation PASS lifecycle, shutdown signals, cleanup progress, attribution, pause/minimize, bounded writes, drops, drift, rotation, passive TCP");
             return 0;
         }
     }

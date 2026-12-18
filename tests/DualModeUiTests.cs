@@ -19,7 +19,9 @@ namespace FastLinkDirectTool.Tests
         {
             internal bool Active, Armed, Pending, FailStop, NullArm, Recoverable, FailRecovery;
             internal int Arms, Starts, Stops, Validations, Reviews, Archives, Resumes;
-            internal bool ReviewAllowed, ArchiveFails;
+            internal bool ReviewAllowed, ArchiveFails, Stale;
+            internal DualReconciliationReport LastReport;
+            public bool NeedsJournalReview { get {return Stale && Pending && !Active && !Armed;} }
             internal ModeRequest LastRequest;
             internal Action BeforeArm;
             internal Func<DualOperationResult> StopBehavior;
@@ -31,8 +33,8 @@ namespace FastLinkDirectTool.Tests
             public bool CanExplicitRecovery { get { return Recoverable && Pending && !Active && !Armed; } }
             private DualOperationResult Result(bool ok) { return new DualOperationResult { Success=ok, Pending=Pending, Message=ok?"fake success":"fake retained cleanup" }; }
             public DualOperationResult ValidateCurrent(){Validations++;return ValidateBehavior==null?Result(!Pending):ValidateBehavior();}
-            public DualReconciliationReport ReviewStaleSession(){Reviews++;return new DualReconciliationReport{CanArchive=ReviewAllowed,HasJournal=true,Message="fake read-only review"};}
-            public DualOperationResult ArchiveStaleSession(bool allowed){if(!allowed)throw new Exception("missing archive approval");Archives++;if(!ArchiveFails)Pending=false;return Result(!ArchiveFails);}
+            public DualReconciliationReport ReviewStaleSession(){Reviews++;return LastReport=new DualReconciliationReport{CanArchive=ReviewAllowed,HasJournal=true,Message="fake read-only review"};}
+            public DualOperationResult ArchiveStaleSession(bool allowed, DualReconciliationReport report){if(report==null || !object.ReferenceEquals(report,LastReport))throw new Exception("archive preview changed");if(!allowed)throw new Exception("missing archive approval");Archives++;if(!ArchiveFails)Pending=false;return Result(!ArchiveFails);}
             public DualOperationResult Arm(ModeRequest request,bool allowed){if(!allowed)throw new Exception("missing permission");LastRequest=request;Arms++;if(BeforeArm!=null)BeforeArm();if(NullArm)return null;Armed=true;return Result(true);}
             public DualOperationResult Start(ModeRequest request,bool allowed){if(!allowed)throw new Exception("missing permission");LastRequest=request;Starts++;Armed=Active=true;return Result(true);}
             public DualOperationResult ResumeAfterChange(ModeRequest request,bool allowed){if(!allowed)throw new Exception("missing recovery intent");LastRequest=request;Resumes++;if(!FailRecovery){Pending=false;Armed=Active=true;}return Result(!FailRecovery);}
@@ -105,6 +107,53 @@ namespace FastLinkDirectTool.Tests
                 if(!form.RequestedApplicationExit||fake.Stops!=1)throw new Exception("Explicit exit did not retain unified cleanup");
             }
         }
+        private static void SimulateWindowsRequest(DualModeForm form)
+        {
+            var e = new FormClosingEventArgs(CloseReason.WindowsShutDown, false);
+            typeof(Form).GetMethod("OnFormClosing", BindingFlags.NonPublic | BindingFlags.Instance)
+                .Invoke(form, new object[] { e });
+            if (!e.Cancel) throw new Exception("Window exit bypassed its owner");
+        }
+
+        private static int WindowsCloseCases(List<string> source)
+        {
+            int passed = 0;
+            foreach (string scenario in new[] { "approved", "denied", "failed", "minimize", "stale", "busy" })
+            {
+                var fake = new FakeSession { Active=scenario!="stale", Pending=scenario=="stale",
+                    Stale=scenario=="stale", FailStop=scenario=="failed" };
+                int prompts = 0;
+                DualModeForm current = null;
+                using (var form = new DualModeForm(source, delegate{}, true, fake, delegate {
+                    prompts++;
+                    current.RequestWindowsClose(); // same notification during the modal prompt
+                    return scenario!="denied";
+                }))
+                {
+                    current = form;
+                    HiddenShow(form);
+                    if (scenario=="busy") Invoke(form,"SetWorking",true);
+                    form.RequestWindowsClose();
+                    SimulateWindowsRequest(form);
+                    if (prompts!=0 || fake.Stops!=0) throw new Exception("Network action on Windows event stack");
+                    if (scenario=="busy") Invoke(form,"SetWorking",false);
+                    if (scenario=="minimize") form.MinimizeToTray();
+                    bool accepted = scenario=="approved" || scenario=="busy";
+                    bool stopped = accepted || scenario=="failed";
+                    if (accepted) Pump(()=>form.IsDisposed);
+                    else if (scenario=="failed") Pump(()=>fake.Stops==1 && !Field<bool>(form,"working"));
+                    else Application.DoEvents();
+                    int expectedPrompts = scenario=="minimize" || scenario=="stale" ? 0 : 1;
+                    if (prompts!=expectedPrompts || fake.Stops!=(stopped?1:0) || form.IsDisposed!=accepted ||
+                        form.RequestedApplicationExit!=accepted || (stopped && !fake.LastStopApproval) ||
+                        fake.Arms+fake.Starts+fake.Resumes+fake.Archives+fake.Reviews!=0)
+                        throw new Exception("Invalid shutdown handling: "+scenario);
+                }
+                passed++;Console.WriteLine("PASS simulated Windows close request: "+scenario);
+            }
+            return passed;
+        }
+
         private static int ExitCases(List<string> source)
         {
             int passed=0;
@@ -243,7 +292,7 @@ namespace FastLinkDirectTool.Tests
                     form.Close();
                 }
                 SessionCases(source);
-                int exitCases=ExitCases(source)+ModeThreeAndArchiveCases(source)+RememberedPermissionCases(source)+TrayCases(source)+SimplifiedUiCases(source,args.Length==1?args[0]:null)+ExplicitIntentCases(source)+MainRuleEditorCases(source,args.Length==1?args[0]:null)+PreparedValidationCases(source)+ExplicitRecoveryCases(source);
+                int exitCases=WindowsCloseCases(source)+ExitCases(source)+ModeThreeAndArchiveCases(source)+RememberedPermissionCases(source)+TrayCases(source)+SimplifiedUiCases(source,args.Length==1?args[0]:null)+ExplicitIntentCases(source)+MainRuleEditorCases(source,args.Length==1?args[0]:null)+PreparedValidationCases(source)+ExplicitRecoveryCases(source)+PolicyNoticeCases(source);
                 var migrated = DualRuleMigration.Propose(source);
                 Console.WriteLine("DUAL_UI_TESTS_OK "+(11+exitCases)+"; rules=" + migrated.Count + "; corporate=" + migrated.Count(r => r.Target == RuleTarget.Corporate) + "; internet=" + migrated.Count(r => r.Target == RuleTarget.Internet) + "; review=" + migrated.Count(r => r.Target == RuleTarget.Review));
                 return 0;
@@ -267,6 +316,34 @@ namespace FastLinkDirectTool.Tests
                         throw new Exception("Archive result incorrectly released ownership or exited");
                 }
                 passed++;Console.WriteLine("PASS old journal UI "+scenario+" uses read-only review and explicit archive only");
+            }
+            foreach(string scenario in new[]{"blocked","cancelled","approved","failed","exit-before-prompt","exit-in-prompt"})
+            {
+                var fake=new FakeSession{Pending=true,Stale=true,ReviewAllowed=scenario!="blocked",ArchiveFails=scenario=="failed"};
+                int prompts=0;
+                DualModeForm current=null;
+                using(var form=new DualModeForm(source,delegate{},true,fake,delegate{
+                    prompts++;
+                    if(scenario=="exit-in-prompt")Click(current,"退出助手");
+                    return scenario!="cancelled";
+                }))
+                {
+                    current=form; HiddenShow(form);
+                    var primary=Field<Button>(form,"enableAction");
+                    if(primary.Text!="核对上次分流" || !primary.Enabled || Field<Button>(form,"saveAction").Enabled ||
+                       Field<Button>(form,"prepareAction").Enabled || fake.Reviews!=0 || prompts!=0)
+                        throw new Exception("startup did not offer a manual review only");
+                    Click(primary);
+                    if(scenario=="exit-before-prompt")Click(form,"退出助手");
+                    Pump(()=>fake.Reviews==1 && Button(form,"检查状态").Enabled);
+                    bool attempted=scenario=="approved" || scenario=="failed";
+                    if(prompts!=((scenario=="blocked" || scenario=="exit-before-prompt")?0:1) ||
+                       fake.Archives!=(attempted?1:0) || fake.Stops+fake.Arms+fake.Resumes+fake.Starts!=0 ||
+                       fake.Pending!=(scenario!="approved") || form.IsDisposed || Field<bool>(form,"closeQueued") ||
+                       primary.Text!=(scenario=="approved"?"开始分流":"核对上次分流"))
+                        throw new Exception("unsafe stale-session primary action: "+scenario);
+                }
+                passed++; Console.WriteLine("PASS stale startup review only: "+scenario);
             }
             var modeFake=new FakeSession();
             using(var form=new DualModeForm(source,delegate{},true,modeFake))
@@ -727,6 +804,64 @@ namespace FastLinkDirectTool.Tests
             }
             return passed;
         }
+        private static int PolicyNoticeCases(List<string> source)
+        {
+            int passed = 0;
+            foreach (bool lockBusy in new[] { false, true })
+            {
+                var fake = new FakeSession { Active = true, Armed = true, Pending = lockBusy };
+                using (var form = new DualModeForm(source, delegate { }, true, fake))
+                {
+                    HiddenShow(form);
+                    Field<ComboBox>(form, "mode").SelectedIndex = 2;
+                    Field<CheckBox>(form, "admission").Checked = Field<CheckBox>(form, "externalOk").Checked = true;
+                    foreach (string value in new[] { "PolicyUnverified", "ReadDeferred", "Skipped", "Running" })
+                    {
+                        string state = value;
+                        fake.ValidateBehavior = delegate { return new DualOperationResult {
+                            State = state, Success = state == "Running" || state == "Skipped",
+                            Message = "fixture " + state }; };
+                        Invoke(form, "RefreshReadOnly");
+                        Pump(() => !Field<bool>(form, "working"));
+                        string notice = Field<Label>(form, "modeNotice").Text;
+                        bool warning = state != "Running";
+                        if (notice.Contains("系统分流策略尚未确认") != warning ||
+                            (warning && (notice.Contains("运行中") || notice.Contains("开始分流"))) ||
+                            (!warning && !notice.Contains("运行中")) ||
+                            !Field<TextBox>(form, "details").Text.Contains("fixture " + state) ||
+                            Field<bool>(form, "automaticChecksPaused") || Field<Button>(form, "enableAction").Enabled ||
+                            !Field<CheckBox>(form, "admission").Checked || !Field<CheckBox>(form, "externalOk").Checked)
+                            throw new Exception("Policy check lost warning, admission, or next validation at " + state);
+                    }
+                    if (fake.Validations != 4 || fake.Stops != 0 || fake.Starts != 0 || fake.Arms != 0 || fake.Resumes != 0)
+                        throw new Exception("Policy warning altered networking or stopped validation");
+                }
+                passed++; Console.WriteLine("PASS unverified policy warning remains through deferral until Running lockBusy=" + lockBusy);
+            }
+            foreach (bool armed in new[] { true, false })
+            {
+                var fake = new FakeSession { Pending = true, Armed = armed, Recoverable = !armed };
+                fake.ValidateBehavior = delegate { return new DualOperationResult { Pending = true,
+                    State = armed ? "InternetProtected" : "CleanupPending",
+                    Message = armed ? "准入后可点“开始分流”重新核验。" : "fixture retained cleanup" }; };
+                using (var form = new DualModeForm(source, delegate { }, true, fake))
+                {
+                    HiddenShow(form); Field<ComboBox>(form, "mode").SelectedIndex = 2;
+                    Invoke(form, "RefreshReadOnly"); Pump(() => !Field<bool>(form, "working"));
+                    string notice = Field<Label>(form, "modeNotice").Text;
+                    string details = Field<TextBox>(form, "details").Text;
+                    string expected = armed ? "开始分流" : "恢复分流";
+                    if (!notice.Contains(expected) || !details.Contains(expected) ||
+                        (armed && (notice.Contains("恢复分流") || details.Contains("停止并恢复"))) ||
+                        Field<Button>(form, "enableAction").Text != expected || !Field<bool>(form, "automaticChecksPaused") ||
+                        fake.Validations != 1 || fake.Stops != 0 || fake.Starts != 0 || fake.Arms != 0 || fake.Resumes != 0)
+                        throw new Exception("Mode three paused hint disagreed with its safe action");
+                }
+                passed++; Console.WriteLine("PASS mode three pending status uses the correct explicit action armed=" + armed);
+            }
+            return passed;
+        }
+
         private static int PreparedValidationCases(List<string> source)
         {
             int passed = 0;

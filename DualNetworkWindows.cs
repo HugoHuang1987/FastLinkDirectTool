@@ -47,8 +47,18 @@ namespace FastLinkDirectTool.Modes
         public long Cost { get; set; }
     }
 
+    internal sealed class RouteReadback
+    {
+        public string Destination { get; set; }
+        public int Index { get; set; }
+        public int Metric { get; set; }
+        public string NextHop { get; set; }
+    }
+
     internal sealed class DualCaptureData
     {
+        public List<RouteReadback> Readback { get; set; }
+        public string PolicyProof { get; set; }
         public List<DualAdapterData> Adapters { get; set; }
         public List<DualDefaultData> Defaults { get; set; }
         public bool SystemProxyActive { get; set; }
@@ -169,9 +179,9 @@ namespace FastLinkDirectTool.Modes
                     case "read.Route4": case "cleanup_read.Route4": case "write.Route4": case "remove.Route4":
                     case "read.Nrpt": case "write.Nrpt": case "remove.Nrpt":
                     case "batch_write.Route4": case "batch_readback.Route4": case "batch_remove.Route4":
-                    case "batch_verify.Route4": case "batch_recovery.Route4":
+                    case "batch_verify.Route4": case "batch_recovery.Route4": case "batch_archive.Route4":
                     case "batch_write.Nrpt": case "batch_readback.Nrpt": case "batch_remove.Nrpt":
-                    case "batch_verify.Nrpt": case "batch_recovery.Nrpt": case "batch_preflight.Nrpt": break;
+                    case "batch_verify.Nrpt": case "batch_recovery.Nrpt": case "batch_archive.Nrpt": case "batch_release.Nrpt": case "batch_preflight.Nrpt": break;
                     default: operation = "other"; break;
                 }
                 long now = milliseconds();
@@ -212,7 +222,7 @@ namespace FastLinkDirectTool.Modes
 
     // Construction is inert. Capture performs bounded reads only. Network writes
     // are exposed solely through the transaction interface and revalidate identity.
-    public sealed class DualNetworkWindowsPlatform : IDualNetworkPlatform, IDualCleanupReadPlatform, IDualBatchNrptPlatform, IDualBatchRoutePlatform, IDualBatchCleanupPlatform, IDualOrphanInspectionPlatform, IDualRecoveryInspectionPlatform
+    public sealed class DualNetworkWindowsPlatform : IDualNetworkPlatform, IDualRouteAuditCapture, IDualCleanupReadPlatform, IDualBatchNrptPlatform, IDualBatchRoutePlatform, IDualBatchCleanupPlatform, IDualOrphanInspectionPlatform, IDualRecoveryInspectionPlatform, IDualArchiveInspectionPlatform, IDualDnsReleaseInspectionPlatform
     {
         private const string Marker = "DUAL_JSON:";
 
@@ -480,6 +490,50 @@ namespace FastLinkDirectTool.Modes
 
         public NetworkSnapshot Capture()
         {
+            bool[] ignored;
+            return CaptureForAudit(null, out ignored);
+        }
+
+        private static bool[] MatchReadback(DualResource[] known, IList<RouteReadback> rows,
+            IDictionary<string, DualAdapterData> fresh)
+        {
+            if (known == null || rows == null || rows.Count > 1024) return null;
+            var map = new Dictionary<string, RouteReadback>(StringComparer.Ordinal);
+            foreach (RouteReadback r in rows)
+            {
+                if (r == null || string.IsNullOrEmpty(r.Destination)) return null;
+                // A second row with the same prefix invalidates both, even when
+                // only one uses the intended interface and next hop.
+                map[r.Destination] = map.ContainsKey(r.Destination) ? null : r;
+            }
+            var matched = new bool[known.Length];
+            for (int i = 0; i < known.Length; ++i)
+            {
+                DualResource spec = known[i];
+                DualAdapterData adapter;
+                RouteReadback row;
+                matched[i] = fresh.TryGetValue(CanonicalGuid(spec.InterfaceId), out adapter)
+                    && adapter.IsUp && adapter.IsPhysical && adapter.Index > 0
+                    && fresh.Values.Count(a => a.Index == adapter.Index) == 1
+                    && map.TryGetValue(spec.Destination, out row) && row != null
+                    && row.Index == adapter.Index && row.Metric == 1 && row.NextHop == spec.NextHop
+                    && (spec.NextHop == adapter.Gateway || spec.NextHop == "0.0.0.0");
+            }
+            return matched;
+        }
+
+        public NetworkSnapshot CaptureForAudit(DualResource[] known, out bool[] matched)
+        {
+            matched = null;
+            if (known != null)
+            {
+                if (known.Length > 512) throw new ArgumentException("路由抽样数量超限。");
+                foreach (var r in known)
+                {
+                    if (r == null || r.Kind != DualResourceKind.Route4) throw new ArgumentException("无效路由抽样。");
+                    ValidateResource(r);
+                }
+            }
             lock (sync)
             {
                 Stopwatch timer = timing == null ? null : Stopwatch.StartNew();
@@ -488,7 +542,7 @@ namespace FastLinkDirectTool.Modes
                 string stage = "build_script";
                 try
                 {
-                string script = BuildCaptureScript(sessionOwners);
+                string script = BuildCaptureScript(sessionOwners, known);
                 stage = "command";
                 result = runner(script, 20000);
                 // A worker error belongs to the command stage, while a successful
@@ -503,6 +557,7 @@ namespace FastLinkDirectTool.Modes
                     SystemProxyActive = data.SystemProxyActive, TunnelActive = data.TunnelActive,
                     TunnelOwnsDefaultRoute = data.TunnelOwnsDefaultRoute,
                     OtherDnsPolicyPresent = data.OtherDnsPolicyPresent,
+                    OwnedPolicyProof = data.PolicyProof ?? string.Empty,
                     CorporateAdmissionVerified = CorporateAdmissionConfirmed,
                     DualConnectionAllowed = DualConnectionConfirmed,
                     InternetReachabilityVerified = false,
@@ -588,6 +643,7 @@ namespace FastLinkDirectTool.Modes
                     }
                     else ClearInternetProof(); // A former topology cannot revive old evidence.
                 }
+                matched = MatchReadback(known, data.Readback, fresh);
                 verified = true;
                 return snapshot;
                 }
@@ -885,6 +941,112 @@ foreach($ns in $list){
             return script.ToString();
         }
 
+        // Check all local policies with the exact session marker, even when
+        // a crash left no corresponding namespace in the saved journal.
+        private const string ArchiveOwnerCheck = @"
+$local=@(Get-DnsClientNrptRule -ErrorAction Stop);
+foreach($rule in $local){
+ if([string]$rule.Comment -ieq $owner){throw 'nrpt_ownership_conflict'}
+};";
+        public void VerifyArchiveOwnerAbsent(string owner)
+        {
+            lock (sync)
+            {
+                ValidateOwner(owner);
+                string script = NrptCommand(new string[0], owner).Append(ArchiveOwnerCheck).ToString();
+                CheckBatchCount(script, 0, "batch_archive.Nrpt", true);
+            }
+        }
+
+        // Run immediately before releasing the IPv4 listener. A namespace may
+        // have disappeared from the journal, or an unrelated rule may now rely
+        // on the same endpoint. Neither case authorizes changing that rule.
+        public void VerifyDnsRelease(string owner)
+        {
+            lock (sync)
+            {
+                ValidateOwner(owner);
+                string script = NrptCommand(new string[0], owner).Append(ArchiveOwnerCheck).Append(@"
+foreach($rule in $local){
+ if($null -ne $rule.PSObject.Properties['DisplayName'] -and [string]$rule.DisplayName -ieq $owner){throw 'nrpt_ownership_conflict'}
+};
+$effective=@(Get-DnsClientNrptPolicy -Effective -ErrorAction Stop);
+foreach($policy in ($local+$effective)){
+ if($null -eq $policy -or $null -eq $policy.PSObject.Properties['NameServers']){throw 'nrpt_ownership_conflict'};
+ foreach($raw in @($policy.NameServers)){
+  foreach($token in ([string]$raw -split '[,;\s]+')){
+   if(!$token){continue};
+   [Net.IPAddress]$address=$null;
+   if(![Net.IPAddress]::TryParse($token,[ref]$address)){throw 'nrpt_ownership_conflict'};
+   if($address.IsIPv4MappedToIPv6){$address=$address.MapToIPv4()};
+   if($address.Equals([Net.IPAddress]::Loopback)){throw 'nrpt_ownership_conflict'}
+  }
+ }
+};
+Write-Output ('DUAL_JSON:'+(@{Value='dns_release_clear'}|ConvertTo-Json -Compress -Depth 4));").ToString();
+                if (Execute<DualValueData>(script, 20000, true, "batch_release.Nrpt").Value != "dns_release_clear")
+                    throw new InvalidOperationException("DNS 依赖核对未完成，保留监听和恢复记录。");
+            }
+        }
+
+        // A cleanup read deliberately ignores competitors. A pre-archive
+        // read must instead reject any remaining destination, on either store,
+        // and any matching local or effective DNS namespace. Never mutate
+        // observed/sessionOwners here, even when the full batch is absent.
+        public void VerifyArchiveAbsenceBatch(IList<DualJournalEntry> entries, string owner)
+        {
+            lock (sync)
+            {
+                DualResourceKind kind = ValidateDependencyBatch(entries, owner, null);
+                string script;
+                if (kind == DualResourceKind.Nrpt)
+                {
+                    script = NrptCommand(entries.Select(e => e.Resource.Namespace), owner).Append(ArchiveOwnerCheck).Append(@"
+$effective=@(Get-DnsClientNrptPolicy -Effective -ErrorAction Stop);
+foreach($ns in $list){
+ if(@(Find-Namespace $local $ns).Count -ne 0 -or @(Find-Namespace $effective $ns).Count -ne 0){throw 'nrpt_ownership_conflict'}
+};").ToString();
+                }
+                else
+                {
+                    var query = new StringBuilder("$ErrorActionPreference='Stop';Set-StrictMode -Version 2.0;\n");
+                    foreach (string id in entries.Select(e => CanonicalGuid(e.Resource.InterfaceId)).Distinct())
+                    {
+                        if (!bindings.ContainsKey(id)) Capture();
+                        query.Append(IdentityGuard(new DualResource { Kind = DualResourceKind.Route4, InterfaceId = id }, false));
+                    }
+                    query.Append("$list=@(").Append(string.Join(",", entries.Select(e => Q(e.Resource.Destination)).ToArray())).Append(@");
+$active=@(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop);
+$persistent=@(Get-NetRoute -AddressFamily IPv4 -PolicyStore PersistentStore -ErrorAction Stop);
+foreach($row in ($active+$persistent)){
+ if($list -contains [string]$row.DestinationPrefix){throw 'route_concurrent_change'}
+};");
+                    script = query.ToString();
+                }
+                CheckBatchCount(script, entries.Count, "batch_archive." + kind, true);
+            }
+        }
+
+        private static DualResourceKind ValidateDependencyBatch(IList<DualJournalEntry> entries, string owner, bool? expectedRestored)
+        {
+            ValidateOwner(owner);
+            if (entries == null || entries.Count == 0 || entries.Count > 96 || entries[0] == null || entries[0].Resource == null)
+                throw new ArgumentException("无效的依赖批次。");
+            var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            DualResourceKind kind = entries[0].Resource.Kind;
+            foreach (DualJournalEntry entry in entries)
+            {
+                DualResource r = entry == null ? null : entry.Resource;
+                ValidateResource(r);
+                ValidateValue(r, entry.After);
+                if (r.Owner != owner || r.Kind != kind || kind == DualResourceKind.Metric4 ||
+                    (kind == DualResourceKind.Route4 && entry.After != "metric=1") ||
+                    entry.Before != null || (expectedRestored.HasValue && entry.Restored != expectedRestored.Value) || !keys.Add(ResourceKey(r)))
+                    throw new InvalidOperationException("资源归属、原值或清理状态不符，保留现状。");
+            }
+            return kind;
+        }
+
         public void VerifyRecoveryBatch(IList<DualJournalEntry> entries, string owner)
         { ProcessDependencies(entries, owner, true, true); }
 
@@ -893,23 +1055,10 @@ foreach($ns in $list){
 
         private void ProcessDependencies(IList<DualJournalEntry> entries, string owner, bool verifyOnly, bool recovery)
         {
-            ValidateOwner(owner);
-            if (entries == null || entries.Count == 0 || entries.Count > 96) throw new ArgumentException("无效的清理批次。");
             lock (sync)
             {
                 if (!verifyOnly && !IsAdministrator) throw new InvalidOperationException("清理需要管理员权限。");
-                var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                DualResourceKind kind = entries[0].Resource.Kind;
-                foreach (DualJournalEntry entry in entries)
-                {
-                    DualResource r = entry.Resource;
-                    ValidateResource(r);
-                    ValidateValue(r, entry.After);
-                    if (r.Owner != owner || r.Kind != kind || kind == DualResourceKind.Metric4 ||
-                        (kind == DualResourceKind.Route4 && entry.After != "metric=1") ||
-                        entry.Before != null || (!recovery && entry.Restored != verifyOnly) || !keys.Add(ResourceKey(r)))
-                        throw new InvalidOperationException("资源归属、原值或清理状态不符，保留现状。");
-                }
+                DualResourceKind kind = ValidateDependencyBatch(entries, owner, recovery ? (bool?)null : verifyOnly);
                 if (recovery)
                 {
                     string inspection = kind == DualResourceKind.Nrpt ? BuildNrptRecovery(entries, owner)
@@ -1197,8 +1346,14 @@ foreach($ns in $list){
 
         public static string BuildCaptureScript(IEnumerable<string> owners)
         {
+            return BuildCaptureScript(owners, null);
+        }
+
+        private static string BuildCaptureScript(IEnumerable<string> owners, DualResource[] known)
+        {
+            string wanted = known == null ? "" : string.Join(",", known.Select(r => Q(r.Destination)).ToArray());
             string[] validOwners = (owners ?? new string[0]).ToArray(); foreach (string owner in validOwners) ValidateOwner(owner);
-            return "$ErrorActionPreference='Stop';Set-StrictMode -Version 2.0;$owned=@(" + string.Join(",", validOwners.Select(Q).ToArray()) + ");\n" + @"
+            return "$ErrorActionPreference='Stop';Set-StrictMode -Version 2.0;$auditPrefixes=@(" + wanted + ");$owned=@(" + string.Join(",", validOwners.Select(Q).ToArray()) + ");\n" + @"
 try {
 $captureStage='physical_adapters';
 $physical=@(Get-NetAdapter -Physical -ErrorAction Stop);
@@ -1210,6 +1365,18 @@ $captureStage='ipv4_interfaces';
 $ipif=@(Get-NetIPInterface -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop);
 $captureStage='ipv4_routes';
 $routes=@(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop);
+# Reuse only requested rows of this ActiveStore snapshot. Never log addresses.
+$readback=@();
+if($auditPrefixes.Count -gt 0){
+ $targets=@{};foreach($prefix in $auditPrefixes){$targets[$prefix]=$true}
+ foreach($entry in $routes){
+  $destination=[string]$entry.DestinationPrefix;
+  if($targets.ContainsKey($destination)){
+   if($readback.Count -ge 1024){$readback=$null;break};
+   $readback+=@{Destination=$destination;Index=[int]$entry.InterfaceIndex;Metric=[int]$entry.RouteMetric;NextHop=[string]$entry.NextHop};
+  }
+ }
+};
 $broad4=@($routes|Where-Object {$_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1')});
 foreach($r in $broad4){if(@($all|Where-Object {$_.ifIndex -eq $r.InterfaceIndex}).Count -ne 1){throw 'ipv4_route_interface_unknown'}};
 function Read-Ipv4Signature([int]$index){
@@ -1286,14 +1453,55 @@ $captureStage='nrpt_local';$nrpt=@(Get-DnsClientNrptRule -ErrorAction Stop);
 $captureStage='nrpt_effective';$effective=@(Get-DnsClientNrptPolicy -Effective -ErrorAction Stop);
 $captureStage='dns_policy';
 $foreign=@($nrpt|Where-Object {$owned -cnotcontains [string]$_.Comment}).Count -gt 0;
+# Use a fast index only for single, unique, exact session rules. Preserve
+# existing foreign-policy checks for ambiguous or non-standard rows.
+$policyProof='';$byNamespace=@{};$seenPolicies=@{};$sessionMarker='';
+$indexed=(-not $foreign -and $nrpt.Count -le 4096);
+if($indexed){
+ foreach($rule in $nrpt){
+  $domain=[string]$rule.Namespace;
+  if(@($rule.Namespace).Count -ne 1 -or $domain -cnotmatch '^[A-Za-z0-9.-]{1,255}$' -or
+     @($rule.NameServers).Count -ne 1 -or [string]$rule.NameServers -cne '127.0.0.1' -or
+     $byNamespace.ContainsKey($domain) -or ($sessionMarker -and $sessionMarker -cne [string]$rule.Comment)){
+    $indexed=$false;break
+  }
+  $byNamespace[$domain]=$true;$sessionMarker=[string]$rule.Comment
+ }
+}
+$exactPolicies=($indexed -and $effective.Count -eq $nrpt.Count);
 foreach($policy in $effective){
  $effectiveServers=@();if($policy.PSObject.Properties.Name -contains 'NameServers'){$effectiveServers=@($policy.NameServers|ForEach-Object {([string]$_).Split(@(',',';',' '),[StringSplitOptions]::RemoveEmptyEntries)})};
  $effectiveOwned=($effectiveServers.Count -eq 1 -and $effectiveServers[0] -ceq '127.0.0.1');
  if($policy.PSObject.Properties.Name -contains 'DirectAccessEnabled'){if($policy.DirectAccessEnabled){$effectiveOwned=$false}};
- foreach($ns in @($policy.Namespace)){$matching=@($nrpt|Where-Object {$owned -ccontains [string]$_.Comment -and @($_.Namespace) -icontains $ns -and [string]$_.NameServers -eq '127.0.0.1'});if($matching.Count -ne 1 -or -not $effectiveOwned){$foreign=$true}}
+ if(@($policy.Namespace).Count -ne 1){$exactPolicies=$false}
+ foreach($ns in @($policy.Namespace)){
+  if($indexed){
+   $key=[string]$ns
+   if(-not $byNamespace.ContainsKey($key) -or -not $effectiveOwned){$foreign=$true}
+   if($seenPolicies.ContainsKey($key) -or $key -cnotmatch '^[A-Za-z0-9.-]{1,255}$'){$exactPolicies=$false}
+   $seenPolicies[$key]=$true
+  }else{
+   $matching=@($nrpt|Where-Object {$owned -ccontains [string]$_.Comment -and @($_.Namespace) -icontains $ns -and [string]$_.NameServers -eq '127.0.0.1'});
+   if($matching.Count -ne 1 -or -not $effectiveOwned){$foreign=$true}
+  }
+ }
 };
+# Return only an aggregate, never a DNS name or the list. Empty has a
+# different representation from an unverified or absent observation.
+if($exactPolicies -and -not $foreign -and $seenPolicies.Count -eq $nrpt.Count){
+ if(!$nrpt.Count){$policyProof='empty'}
+ else{
+  try {
+   [string[]]$orderedNames=@($byNamespace.Keys|ForEach-Object {$_.ToLowerInvariant()});
+   [Array]::Sort($orderedNames,[StringComparer]::Ordinal);
+   $hash=[System.Security.Cryptography.SHA256]::Create();
+   try{$policyProof=[Convert]::ToBase64String($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($sessionMarker+'|'+($orderedNames -join '|'))))}
+   finally{$hash.Dispose()}
+  }catch{$policyProof=''}
+ }
+}
 $captureStage='encode';
-Write-Output ('DUAL_JSON:'+(@{Adapters=$items;Defaults=$defaults;SystemProxyActive=$proxyActive;TunnelActive=$tunnel;TunnelOwnsDefaultRoute=$tunnelOwnsDefault;OtherDnsPolicyPresent=$foreign}|ConvertTo-Json -Compress -Depth 7));
+Write-Output ('DUAL_JSON:'+(@{Adapters=$items;Defaults=$defaults;Readback=$readback;PolicyProof=$policyProof;SystemProxyActive=$proxyActive;TunnelActive=$tunnel;TunnelOwnsDefaultRoute=$tunnelOwnsDefault;OtherDnsPolicyPresent=$foreign}|ConvertTo-Json -Compress -Depth 7));
 } catch {
  # A fixed failure envelope, never an empty successful network or exception text.
  Write-Output ('DUAL_JSON:'+(@{CaptureFailureStage=$captureStage}|ConvertTo-Json -Compress));
@@ -1303,7 +1511,7 @@ Write-Output ('DUAL_JSON:'+(@{Adapters=$items;Defaults=$defaults;SystemProxyActi
     }
 
     // A corrupt or foreign journal is a hard error, never an empty state.
-    public sealed partial class DualFileJournal : IDualJournal
+    public sealed partial class DualFileJournal : IDualJournal, IDualConditionalJournal, IDualConditionalDelete
     {
         private readonly string path;
         private readonly object sync = new object();
@@ -1349,49 +1557,118 @@ Write-Output ('DUAL_JSON:'+(@{Adapters=$items;Defaults=$defaults;SystemProxyActi
             lock (sync)
             {
                 CheckPath(); if (!File.Exists(path)) return null;
-                FileInfo info = new FileInfo(path); if (info.Length < 2 || info.Length > 4 * 1024 * 1024) throw new InvalidDataException("双网恢复记录大小异常。");
-                try
-                {
-                    byte[] source;
-                    using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
-                    {
-                        if (input.Length < 2 || input.Length > 4 * 1024 * 1024) throw new InvalidDataException("恢复记录大小异常。");
-                        source = new byte[(int)input.Length];
-                        int offset = 0, read;
-                        while (offset < source.Length && (read = input.Read(source, offset, source.Length - offset)) > 0) offset += read;
-                        if (offset != source.Length) throw new EndOfStreamException();
-                    }
-                    string json;
-                    using (var reader = new StreamReader(new MemoryStream(source, false), Encoding.UTF8, true))
-                        json = reader.ReadToEnd();
-                    DualJournalDocument document = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024, RecursionLimit = 32 }.Deserialize<DualJournalDocument>(json);
-                    if (document != null) document.LoadedBytesSha256 = ArchiveDigest(source);
-                    Validate(document); return document;
-                }
-                catch (Exception error) { throw new InvalidDataException("双网恢复记录损坏；保留原文件并停止自动操作。", error); }
+                using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    return ReadDocument(input);
             }
+        }
+
+        private DualJournalDocument ReadDocument(Stream input)
+        {
+            try
+            {
+                if (input.Length < 2 || input.Length > 4 * 1024 * 1024) throw new InvalidDataException("恢复记录大小异常。");
+                byte[] source = new byte[(int)input.Length];
+                int offset = 0, read;
+                while (offset < source.Length && (read = input.Read(source, offset, source.Length - offset)) > 0) offset += read;
+                if (offset != source.Length) throw new EndOfStreamException();
+                string json;
+                using (var reader = new StreamReader(new MemoryStream(source, false), Encoding.UTF8, true))
+                    json = reader.ReadToEnd();
+                var document = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024, RecursionLimit = 32 }.Deserialize<DualJournalDocument>(json);
+                Validate(document);
+                document.LoadedBytesSha256 = ArchiveDigest(source);
+                // Retain the very first observation across rechecks. In particular
+                // preserve edits to unknown fields during recovery after restart.
+                if (committedFingerprint == null)
+                {
+                    committedFingerprint = DualJournalFingerprint.Compute(document);
+                    committedBytes = document.LoadedBytesSha256;
+                }
+                return document;
+            }
+            catch (Exception error) { throw new InvalidDataException("双网恢复记录损坏；保留原文件并停止自动操作。", error); }
+        }
+
+        private string committedFingerprint;
+        private string committedBytes;
+
+        // Each instance has its own sync object. Serialize all cooperating writers
+        // by path, including recovery and retirement in other processes. Do not
+        // wait on another writer from a DNS callback or remove an existing lock.
+        private FileStream AcquireWriter()
+        {
+            CheckPath();
+            return new FileStream(path + ".write.lock", FileMode.CreateNew, FileAccess.ReadWrite,
+                FileShare.None, 1, FileOptions.DeleteOnClose);
+        }
+
+        private void RequireExpected(DualJournalDocument previous, string expected)
+        {
+            if ((previous == null ? null : DualJournalFingerprint.Compute(previous)) != expected ||
+                (previous != null && committedFingerprint == expected && committedBytes != previous.LoadedBytesSha256))
+                throw new InvalidDataException("会话记录已变化，保留现有文件。");
         }
 
         public void Save(DualJournalDocument document)
         {
+            SaveCore(document, false, null);
+        }
+
+        public void SaveIfUnchanged(DualJournalDocument document, string expectedFingerprint)
+        {
+            SaveCore(document, true, expectedFingerprint);
+        }
+
+        private void SaveCore(DualJournalDocument document, bool conditional, string expected)
+        {
             lock (sync)
             {
                 Validate(document); CheckPath();
-                if (File.Exists(path))
-                {
-                    DualJournalDocument previous = Load();
-                    if (previous.Scope != document.Scope || previous.Owner != document.Owner || previous.Generation > document.Generation)
-                        throw new InvalidDataException("不允许覆盖其他会话或更新代次的恢复记录。");
-                }
                 byte[] bytes = new UTF8Encoding(false).GetBytes(new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 }.Serialize(document));
                 if (bytes.Length > 4 * 1024 * 1024) throw new InvalidDataException("Journal too large.");
+                string fingerprint = DualJournalFingerprint.Compute(document);
+                string digest = ArchiveDigest(bytes);
                 string directory = Path.GetDirectoryName(path); Directory.CreateDirectory(directory); CheckPath();
                 string temporary = Path.Combine(directory, "dual-session." + Guid.NewGuid().ToString("N") + ".tmp");
+                using (AcquireWriter())
                 try
                 {
                     using (FileStream stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
                     { stream.Write(bytes, 0, bytes.Length); stream.Flush(true); }
-                    if (File.Exists(path)) File.Replace(temporary, path, null); else File.Move(temporary, path);
+                    // Compare the previous state AFTER the slow flush. Deny in-place
+                    // writers until Replace commits. Move cannot clobber a new file.
+                    CheckPath();
+                    if (File.Exists(path))
+                    {
+                        using (var held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+                        {
+                            DualJournalDocument previous = ReadDocument(held);
+                            if (conditional) RequireExpected(previous, expected);
+                            if (previous == null || previous.Scope != document.Scope || previous.Owner != document.Owner || previous.Generation > document.Generation)
+                                throw new InvalidDataException("不允许覆盖其他会话或更新代次的恢复记录。");
+                            // A non-cooperating editor could rename a replacement
+                            // over the path. Keep the displaced bytes until they
+                            // are proven to be precisely the document we read.
+                            string displaced = temporary + ".previous";
+                            File.Replace(temporary, path, displaced);
+                            CheckPath();
+                            if ((File.GetAttributes(displaced) & FileAttributes.ReparsePoint) != 0)
+                                throw new InvalidDataException("保存时路径改变，保留冲突副本。");
+                            using (var original = new FileStream(displaced, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+                            {
+                                if (ReadDocument(original).LoadedBytesSha256 != previous.LoadedBytesSha256)
+                                    throw new InvalidDataException("保存时发现并发替换，保留 .previous 冲突副本。");
+                            }
+                            File.Delete(displaced);
+                        }
+                    }
+                    else
+                    {
+                        if (conditional) RequireExpected(null, expected);
+                        File.Move(temporary, path);
+                    }
+                    committedFingerprint = fingerprint;
+                    committedBytes = digest;
                 }
                 finally { if (File.Exists(temporary)) File.Delete(temporary); }
             }
@@ -1399,7 +1676,25 @@ Write-Output ('DUAL_JSON:'+(@{Adapters=$items;Defaults=$defaults;SystemProxyActi
 
         public void Delete()
         {
-            lock (sync) { CheckPath(); if (!File.Exists(path)) return; Load(); File.Delete(path); if (File.Exists(path)) throw new IOException("恢复记录删除后仍然存在。"); }
+            DeleteCore(null);
+        }
+
+        public void DeleteIfUnchanged(string expectedFingerprint)
+        {
+            if (string.IsNullOrEmpty(expectedFingerprint)) throw new InvalidDataException("缺少已确认的记录。");
+            DeleteCore(expectedFingerprint);
+        }
+
+        private void DeleteCore(string expected)
+        {
+            lock (sync)
+            {
+                CheckPath();
+                if (!File.Exists(path) && expected == null) return;
+                using (AcquireWriter()) DeleteVerifiedHandle(expected);
+                if (File.Exists(path)) throw new IOException("恢复记录删除后仍然存在。");
+                committedFingerprint = committedBytes = null;
+            }
         }
     }
 }

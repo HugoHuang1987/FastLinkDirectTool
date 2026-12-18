@@ -133,6 +133,29 @@ namespace FastLinkDirectTool.Tests
         }
         private static int Rcode(byte[] packet) { return packet[3] & 15; }
         private static void Require(bool ok, string message) { if (!ok) throw new InvalidOperationException(message); }
+        private static void CheckFinalCounter(Harness h, byte[] query, int code, string expected, int attempts, int routes)
+        {
+            var before = new Dictionary<string, object>();
+            var after = new Dictionary<string, object>();
+            DualDnsCounters.AddTo(before);
+            byte[] reply = h.Handle(query);
+            DualDnsCounters.AddTo(after);
+            Require(Rcode(reply) == code && h.Transport.Calls.Count == attempts && h.Routes == routes,
+                "Unexpected reply, transport attempts or route callbacks for " + expected);
+            Require((long)after["dns_handled"] - (long)before["dns_handled"] == 1 &&
+                (long)after["dns_errors"] - (long)before["dns_errors"] == (expected == null ? 0 : 1) &&
+                (long)after["dns_nxdomain"] - (long)before["dns_nxdomain"] == (code == 3 ? 1 : 0),
+                "Final response counted incorrectly for " + expected);
+            long total = 0;
+            foreach (string name in new[] { "query", "policy", "session", "transport", "upstream", "answer", "route", "other" })
+            {
+                string key = "dns_error_" + name;
+                long value = (long)after[key];
+                Require(value - (long)before[key] == (name == expected ? 1 : 0), "Wrong final stage " + key + " for " + expected);
+                total += value;
+            }
+            Require(total == (long)after["dns_errors"], "Non-exclusive DNS errors");
+        }
         private static void Rejected(Harness h, byte[] query, int code = 2)
         { byte[] reply = h.Handle(query); Require(Rcode(reply) == code && h.Routes == 0 && DualDnsPacket.U16(reply, 6) == 0, "Unsafe packet was not rejected before route callback."); }
         private static void RejectPacket(Action body)
@@ -696,7 +719,101 @@ namespace FastLinkDirectTool.Tests
                 Require((long)after["dns_handled"] - (long)before["dns_handled"] == 2, "Wrong query count");
                 Require((long)after["dns_errors"] - (long)before["dns_errors"] == 1, "Wrong failure count");
                 Require((long)after["dns_routed_corporate"] - (long)before["dns_routed_corporate"] == 1, "Wrong route count");
-                Require(after.Count == 6 && after.Values.All(v => v is long), "DNS data leaked");
+                Require((long)after["dns_upstream_calls"] - (long)before["dns_upstream_calls"] == 1, "Inactive query counted as upstream work.");
+                Require((long)after["dns_route_callback_calls"] - (long)before["dns_route_callback_calls"] == 1, "Inactive query counted as route work.");
+                Require(after.Count == 32 && after.Values.All(v => v is long), "DNS data leaked");
+                foreach (var name in new[] { "wait", "recheck", "capture", "apply" })
+                    foreach (var counter in new[] { "calls", "slow_1s", "total_ms" })
+                        Require(after.ContainsKey("dns_route_" + name + "_" + counter), "Missing DNS route metric.");
+                Require((long)after["dns_upstream_slow_1s"] == DualDnsCounters.Upstream.Slow &&
+                    (long)after["dns_upstream_total_ms"] == DualDnsCounters.Upstream.TotalMilliseconds &&
+                    (long)after["dns_route_callback_slow_1s"] == DualDnsCounters.RouteCallback.Slow &&
+                    (long)after["dns_route_callback_total_ms"] == DualDnsCounters.RouteCallback.TotalMilliseconds, "Stage timing fields missing or inconsistent.");
+            });
+            test("DNS final errors exclude positive, empty and negative replies, even after retries", delegate
+            {
+                CheckFinalCounter(new Harness(), Query(), 0, null, 1, 1);
+                CheckFinalCounter(new Harness(), Query(CompanyHost, 28), 0, null, 0, 0);
+                Harness h = new Harness();
+                h.Transport.Handler = delegate(byte[] q, Call c)
+                {
+                    if (h.Transport.Calls.Count == 1) throw new TimeoutException();
+                    return Answer(q, new[] { A(CompanyHost, "10.20.30.40") });
+                };
+                CheckFinalCounter(h, Query(), 0, null, 2, 1);
+                h = new Harness();
+                h.Transport.Handler = delegate(byte[] q, Call c)
+                { return Answer(q, new Record[0], null, h.Transport.Calls.Count == 1 ? 0x8182 : 0x8183); };
+                CheckFinalCounter(h, Query(), 3, null, 2, 0);
+            });
+            test("DNS final errors classify query, policy, session and uncategorized failures once", delegate
+            {
+                CheckFinalCounter(new Harness(), new byte[1], 1, "query", 0, 0);
+                CheckFinalCounter(new Harness(), Query(CompanyHost, 16), 5, "policy", 0, 0);
+                CheckFinalCounter(new Harness { Active = false }, Query(), 2, "session", 0, 0);
+                Harness h = new Harness();
+                h.BeforeRouteReturn = delegate { h.Active = false; };
+                CheckFinalCounter(h, Query(), 2, "session", 1, 1);
+                h = new Harness();
+                h.Session.Snapshot.Adapters[0].DnsServers.Clear();
+                CheckFinalCounter(h, Query(), 2, "other", 0, 0);
+            });
+            test("DNS final error uses the last failed stage and distinguishes unsafe answers from route rejection", delegate
+            {
+                Harness h = new Harness();
+                h.Transport.Handler = delegate(byte[] q, Call c)
+                {
+                    if (h.Transport.Calls.Count == 1) return Answer(q, new Record[0], null, 0x8182);
+                    throw new TimeoutException();
+                };
+                CheckFinalCounter(h, Query(), 2, "transport", 2, 0);
+                h = new Harness();
+                h.Transport.Handler = delegate(byte[] q, Call c)
+                {
+                    if (h.Transport.Calls.Count == 1) throw new TimeoutException();
+                    return Answer(q, new Record[0], null, 0x8182);
+                };
+                CheckFinalCounter(h, Query(), 2, "upstream", 2, 0);
+                h = new Harness();
+                h.Transport.Handler = delegate { return new byte[1]; };
+                CheckFinalCounter(h, Query(), 2, "answer", 2, 0);
+                h = new Harness();
+                h.Transport.Handler = delegate(byte[] q, Call c) { return Answer(q, new[] { A(CompanyHost, "127.0.0.1") }); };
+                CheckFinalCounter(h, Query(), 2, "answer", 1, 0);
+                h = new Harness();
+                const string locator = "_ldap._tcp.corp.example.test";
+                h.Transport.Handler = delegate(byte[] q, Call c) { return Answer(q, new[] { Service(locator, "127.0.0.1") }); };
+                CheckFinalCounter(h, Query(locator, 33), 2, "answer", 1, 0);
+                CheckFinalCounter(new Harness { AcceptRoutes = false }, Query(), 2, "route", 1, 1);
+            });
+            test("DNS stage timing includes exactly one second and accumulates fractional milliseconds", delegate
+            {
+                var stage = new DualDnsCounters.StageTiming();
+                stage.Record(Stopwatch.Frequency - 1);
+                Require(stage.Calls == 1 && stage.Slow == 0, "Subsecond stage counted as slow.");
+                stage.Record(1);
+                stage.Record(Stopwatch.Frequency);
+                Require(stage.Calls == 3 && stage.Slow == 1 && stage.TotalMilliseconds == 2000, "Stage threshold or cumulative conversion incorrect.");
+            });
+            test("DNS stage counters include failed upstream attempts, TCP fallback and a throwing route callback", delegate
+            {
+                var before = new Dictionary<string, object>(); var after = new Dictionary<string, object>();
+                DualDnsCounters.AddTo(before);
+                Harness h = new Harness();
+                h.Transport.Handler = delegate(byte[] q, Call c)
+                {
+                    if (h.Transport.Calls.Count == 1) throw new TimeoutException();
+                    return c.Tcp ? Answer(q, new[] { A(CompanyHost, "10.20.30.40") }) : Answer(q, new Record[0], null, 0x8380);
+                };
+                h.BeforeRouteReturn = delegate { throw new InvalidOperationException(); };
+                Require(Rcode(h.Handle(Query())) == 2 && h.Transport.Calls.Count == 3 && h.Routes == 1, "Unexpected retry or route outcome.");
+                DualDnsCounters.AddTo(after);
+                Require((long)after["dns_upstream_calls"] - (long)before["dns_upstream_calls"] == 3, "Upstream attempts lost.");
+                Require((long)after["dns_errors"] - (long)before["dns_errors"] == 1 &&
+                    (long)after["dns_error_route"] - (long)before["dns_error_route"] == 1, "Route exception not classified exactly once.");
+                Require((long)after["dns_route_callback_calls"] - (long)before["dns_route_callback_calls"] == 1, "Failed callback lost.");
+                Require((long)after["dns_handled"] - (long)before["dns_handled"] == 1 &&
+                    (long)after["dns_routed_corporate"] == (long)before["dns_routed_corporate"], "Attempt counts changed response counts.");
             });
             test("CNAME rdata trailing bytes invalidate whole packet", delegate
             {

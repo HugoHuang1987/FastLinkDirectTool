@@ -388,17 +388,66 @@ namespace FastLinkDirectTool.Modes
         }
     }
 
+    internal enum DualDnsError { Other, Query, Policy, Session, Transport, Upstream, Answer, Route }
+
     // Process-scoped, monotonic counters. No packet contents, names or addresses
     // leave the DNS code. A prepared reply does not prove delivery or HTTPS success.
     internal static class DualDnsCounters
     {
-        private static long handled, failures, negative, slow, corporate, internet;
-        internal static void Record(byte[] reply, long started)
+        // Count actual calls, including failures and each upstream retry.
+        // Keep ticks until publication so sub-millisecond calls accumulate.
+        internal sealed class StageTiming
+        {
+            private long calls, slow, ticks;
+            // Value type: a hot answer takes no heap allocation, timer or IO.
+            internal struct Measurement : IDisposable
+            {
+                private readonly StageTiming counter;
+                private readonly long started;
+                internal Measurement(StageTiming stage) { counter = stage; started = Stopwatch.GetTimestamp(); }
+                public void Dispose() { counter.Record(Stopwatch.GetTimestamp() - started); }
+            }
+            internal Measurement Measure() { return new Measurement(this); }
+            internal void Publish(Dictionary<string, object> row, string prefix)
+            {
+                row[prefix + "_calls"] = Calls;
+                row[prefix + "_slow_1s"] = Slow;
+                row[prefix + "_total_ms"] = TotalMilliseconds;
+            }
+            internal void Record(long elapsedTicks)
+            {
+                Interlocked.Increment(ref calls);
+                if (elapsedTicks >= Stopwatch.Frequency) Interlocked.Increment(ref slow);
+                if (elapsedTicks > 0) Interlocked.Add(ref ticks, elapsedTicks);
+            }
+            internal long Calls { get { return Interlocked.Read(ref calls); } }
+            internal long Slow { get { return Interlocked.Read(ref slow); } }
+            internal long TotalMilliseconds { get { return (long)(Interlocked.Read(ref ticks) * 1000.0 / Stopwatch.Frequency); } }
+        }
+        internal static readonly StageTiming Upstream = new StageTiming();
+        internal static readonly StageTiming RouteCallback = new StageTiming();
+        internal static readonly StageTiming RouteWait = new StageTiming();
+        internal static readonly StageTiming RouteRecheck = new StageTiming();
+        internal static readonly StageTiming RouteCapture = new StageTiming();
+        internal static readonly StageTiming RouteApply = new StageTiming();
+        private static long handled, negative, slow, corporate, internet;
+        // Index by DualDnsError. No allocation or string handling on the packet path.
+        private static readonly string[] ErrorNames = {
+            "dns_error_other", "dns_error_query", "dns_error_policy", "dns_error_session",
+            "dns_error_transport", "dns_error_upstream", "dns_error_answer", "dns_error_route"
+        };
+        private static readonly long[] Errors = new long[ErrorNames.Length];
+        internal static void Record(byte[] reply, long started, DualDnsError stage)
         {
             Interlocked.Increment(ref handled);
             int code = reply == null || reply.Length < 12 ? -1 : reply[3] & 15;
             if (code == 3) Interlocked.Increment(ref negative);
-            else if (code != 0) Interlocked.Increment(ref failures);
+            else if (code != 0)
+            {
+                int index = (int)stage;
+                if ((uint)index >= (uint)Errors.Length) index = (int)DualDnsError.Other;
+                Interlocked.Increment(ref Errors[index]);
+            }
             if (Stopwatch.GetTimestamp() - started >= Stopwatch.Frequency) Interlocked.Increment(ref slow);
         }
         internal static void Routed(RuleTarget target)
@@ -409,11 +458,25 @@ namespace FastLinkDirectTool.Modes
         internal static void AddTo(Dictionary<string, object> row)
         {
             row["dns_handled"] = Interlocked.Read(ref handled);
-            row["dns_errors"] = Interlocked.Read(ref failures);
+            // Derive the total from these exact reads, including during concurrent updates.
+            long failures = 0;
+            for (int i = 0; i < Errors.Length; i++)
+            {
+                long value = Interlocked.Read(ref Errors[i]);
+                row[ErrorNames[i]] = value;
+                failures += value;
+            }
+            row["dns_errors"] = failures;
             row["dns_nxdomain"] = Interlocked.Read(ref negative);
             row["dns_slow_1s"] = Interlocked.Read(ref slow);
             row["dns_routed_corporate"] = Interlocked.Read(ref corporate);
             row["dns_routed_internet"] = Interlocked.Read(ref internet);
+            Upstream.Publish(row, "dns_upstream");
+            RouteCallback.Publish(row, "dns_route_callback");
+            RouteWait.Publish(row, "dns_route_wait");
+            RouteRecheck.Publish(row, "dns_route_recheck");
+            RouteCapture.Publish(row, "dns_route_capture");
+            RouteApply.Publish(row, "dns_route_apply");
         }
     }
 
@@ -423,16 +486,37 @@ namespace FastLinkDirectTool.Modes
         {
             long started = Stopwatch.GetTimestamp();
             byte[] result = null;
-            try { return result = HandleCore(packet, clientTcp, session, transport, current); }
-            finally { DualDnsCounters.Record(result, started); }
+            DualDnsError stage = DualDnsError.Other;
+            try { return result = HandleCore(packet, clientTcp, session, transport, current, ref stage); }
+            finally { DualDnsCounters.Record(result, started, stage); }
         }
 
-        private static byte[] HandleCore(byte[] packet, bool clientTcp, DualDnsSession session, IDualDnsTransport transport, Func<bool> current)
+        private static byte[] TimedExchange(IDualDnsTransport transport, byte[] query, string source, string server, bool tcp, int timeout)
         {
+            long started = Stopwatch.GetTimestamp();
+            try { return transport.Exchange(query, source, server, tcp, timeout); }
+            finally { DualDnsCounters.Upstream.Record(Stopwatch.GetTimestamp() - started); }
+        }
+
+        private static bool TimedRouteCallback(DualDnsSession session, RuleTarget target, string[] addresses)
+        {
+            long started = Stopwatch.GetTimestamp();
+            try { return session.RouteCallback(session.Generation, target, addresses); }
+            finally { DualDnsCounters.RouteCallback.Record(Stopwatch.GetTimestamp() - started); }
+        }
+
+        // Only the final failing stage counts. A successful retry, NODATA or
+        // NXDOMAIN overrides earlier failures through the final reply code.
+        private static byte[] HandleCore(byte[] packet, bool clientTcp, DualDnsSession session, IDualDnsTransport transport,
+            Func<bool> current, ref DualDnsError stage)
+        {
+            stage = DualDnsError.Query;
             DualDnsQuestion question;
             try { question = DualDnsPacket.ReadQuery(packet); }
             catch { return DualDnsPacket.Error(packet, 1); }
+            stage = DualDnsError.Session;
             if (session == null || transport == null || current == null || !current()) return DualDnsPacket.Reply(question, null, 2, false);
+            stage = DualDnsError.Policy;
             // SRV discovery returns names only. Subsequent A lookups still go
             // through the ordinary verified route gate on the corporate adapter.
             if (question.Type == 28 || question.Type == 64 || question.Type == 65)
@@ -454,30 +538,40 @@ namespace FastLinkDirectTool.Modes
             if (classification.Blocked) return DualDnsPacket.Reply(question, null, 2, false);
             if (serviceLookup && classification.Target != RuleTarget.Corporate)
                 return DualDnsPacket.Reply(question, null, 5, false);
+            stage = DualDnsError.Session;
             string id = classification.Target == RuleTarget.Corporate ? session.Request.CorporateAdapterId : session.Request.InternetAdapterId;
             AdapterSnapshot adapter = session.Snapshot.Adapters.Single(delegate(AdapterSnapshot a) { return a != null && string.Equals(a.Id, id, StringComparison.OrdinalIgnoreCase); });
+            stage = DualDnsError.Other;
             byte[] query = DualDnsPacket.Query(question);
             Stopwatch budget = Stopwatch.StartNew();
             foreach (string server in adapter.DnsServers.Distinct(StringComparer.OrdinalIgnoreCase).Take(2))
             {
+                stage = DualDnsError.Session;
                 if (!current()) break;
                 try
                 {
+                    stage = DualDnsError.Transport;
                     int timeout = Math.Min(1500, 4500 - (int)budget.ElapsedMilliseconds);
                     if (timeout <= 0) break;
-                    byte[] response = transport.Exchange(query, adapter.Address, server, clientTcp, timeout);
+                    byte[] response = TimedExchange(transport, query, adapter.Address, server, clientTcp, timeout);
+                    stage = DualDnsError.Answer;
                     bool truncated = DualDnsPacket.CheckEnvelope(response, question);
                     if (truncated)
                     {
                         if (clientTcp) throw new InvalidDataException("Truncated TCP answer.");
+                        stage = DualDnsError.Transport;
                         timeout = Math.Min(2000, 4500 - (int)budget.ElapsedMilliseconds);
                         if (timeout <= 0) break;
-                        response = transport.Exchange(query, adapter.Address, server, true, timeout);
+                        response = TimedExchange(transport, query, adapter.Address, server, true, timeout);
                     }
+                    stage = DualDnsError.Answer;
                     DualDnsAnswer answer = DualDnsPacket.ReadAnswer(response, question);
+                    stage = DualDnsError.Session;
                     if (!current()) break;
+                    stage = DualDnsError.Upstream;
                     if (answer.Rcode != 0 && answer.Rcode != 3) continue;
                     if (answer.Rcode == 3) return DualDnsPacket.Reply(question, null, 3, false);
+                    stage = DualDnsError.Answer;
                     if (serviceLookup)
                     {
                         foreach (DualDnsRecord record in answer.Records)
@@ -489,7 +583,9 @@ namespace FastLinkDirectTool.Modes
                                 return DualDnsPacket.Reply(question, null, 2, false);
                         }
                         byte[] serviceReply = DualDnsPacket.Reply(question, answer.Records, 0, false);
+                        stage = DualDnsError.Session;
                         if (!current()) return DualDnsPacket.Reply(question, null, 2, false);
+                        stage = DualDnsError.Answer;
                         return !clientTcp && serviceReply.Length > 512 ? DualDnsPacket.Reply(question, null, 0, true) : serviceReply;
                     }
                     if (answer.Addresses.Count == 0) return DualDnsPacket.Reply(question, null, 0, false);
@@ -504,12 +600,16 @@ namespace FastLinkDirectTool.Modes
                     byte[] reply = DualDnsPacket.Reply(question, safeRecords, 0, false);
                     if (!clientTcp && reply.Length > 512) return DualDnsPacket.Reply(question, null, 0, true);
                     bool installed = false;
+                    stage = DualDnsError.Session;
                     if (current())
                     {
-                        try { installed = session.RouteCallback(session.Generation, routed.Target, routed.Addresses.ToArray()); }
+                        stage = DualDnsError.Route;
+                        try { installed = TimedRouteCallback(session, routed.Target, routed.Addresses.ToArray()); }
                         catch { return DualDnsPacket.Reply(question, null, 2, false); }
+                        if (installed) stage = DualDnsError.Session;
                     }
                     if (!installed || !current()) return DualDnsPacket.Reply(question, null, 2, false);
+                    stage = DualDnsError.Other;
                     DualDnsCounters.Routed(routed.Target);
                     try
                     {
